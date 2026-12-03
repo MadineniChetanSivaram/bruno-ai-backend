@@ -343,6 +343,7 @@ export const coachMessages = pgTable(
     sender: text('sender', { enum: ['user', 'bruno'] }).notNull(),
     message: text('message').notNull(),
     category: text('category').notNull().default('general'),
+    interactionId: text('interaction_id'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().default(sql`now()`),
   },
   (table) => [index('coach_messages_user_id_idx').on(table.userId)],

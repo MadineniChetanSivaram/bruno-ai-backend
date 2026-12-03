@@ -1,0 +1,833 @@
+import { GoogleGenAI, type GoogleGenAIInteraction } from '@google/genai';
+import { and, asc, desc, eq, ilike, isNull, or } from 'drizzle-orm';
+import { env } from '../../config/env.js';
+import { db } from '../../db/connection.js';
+import {
+  bmiLogs,
+  coachMessages,
+  constraints,
+  exercises,
+  routineExercises,
+  routines,
+  sessionSets,
+  users,
+  workoutSessions,
+} from '../../db/schema.js';
+import {
+  calculateStartingWeight,
+  isEquipmentAvailable,
+  isSafeFromInjuries,
+  parseUpperRepBound,
+  roundToPlateIncrement,
+} from '../../services/biomechanics.js';
+import { getUserAnalyticsSnapshot } from '../analytics/analytics.routes.js';
+import { getRecoverySummaryForUser } from '../overload/overload.routes.js';
+import {
+  getActiveProgramForUser,
+  getUserActiveGymAndConstraints,
+  hydrateProgram,
+  type ProgramHydrated,
+} from '../programs/programs.service.js';
+
+export type CoachCategory = 'swap' | 'overload' | 'form' | 'recovery' | 'general';
+
+export const COACH_MODEL = 'gemini-3.8-flash';
+
+export function classifyQuery(q: string): CoachCategory {
+  const lower = q.toLowerCase();
+  if (
+    lower.includes('swap') ||
+    lower.includes('machine') ||
+    lower.includes('substitute') ||
+    lower.includes('alternative') ||
+    lower.includes('busy')
+  ) {
+    return 'swap';
+  }
+  if (
+    lower.includes('weight') ||
+    lower.includes('overload') ||
+    lower.includes('heavy') ||
+    lower.includes('progression') ||
+    lower.includes('increase') ||
+    /\bpr(s)?\b/.test(lower)
+  ) {
+    return 'overload';
+  }
+  if (
+    lower.includes('form') ||
+    lower.includes('cue') ||
+    lower.includes('technique') ||
+    lower.includes('safe') ||
+    lower.includes('protect') ||
+    lower.includes('pain') ||
+    lower.includes('joint')
+  ) {
+    return 'form';
+  }
+  if (
+    lower.includes('recover') ||
+    lower.includes('rest') ||
+    lower.includes('sore') ||
+    lower.includes('sleep') ||
+    lower.includes('fatigue') ||
+    lower.includes('deload')
+  ) {
+    return 'recovery';
+  }
+  return 'general';
+}
+
+const VALID_JOINTS = new Set([
+  'lower_back',
+  'shoulder',
+  'knee',
+  'elbow',
+  'wrist',
+  'hip',
+  'neck',
+  'ankle',
+  'rotator_cuff',
+  'hamstring',
+]);
+
+const COACH_TOOLS = [
+  {
+    type: 'function' as const,
+    name: 'get_swap_alternatives',
+    description:
+      'Find up to 3 biomechanically matched, equipment-compatible, injury-safe exercise alternatives for a prescribed exercise in the user active workout routine.',
+    parameters: {
+      type: 'object',
+      properties: {
+        exerciseName: {
+          type: 'string',
+          description: 'Name (or partial name) of the exercise to replace.',
+        },
+      },
+      required: ['exerciseName'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'swap_routine_exercise',
+    description:
+      'Replace an exercise in the user workout routine with an injury-safe, gym-compatible alternative when the user asks to swap or replace an exercise.',
+    parameters: {
+      type: 'object',
+      properties: {
+        currentExerciseName: {
+          type: 'string',
+          description: 'Current exercise name in the routine to replace.',
+        },
+        newExerciseName: {
+          type: 'string',
+          description:
+            'Optional desired replacement exercise name or keyword (e.g. "dumbbell press"). If omitted, picks the best safe match.',
+        },
+        applyToProgram: {
+          type: 'boolean',
+          description: 'Apply swap across the full program block (default true).',
+        },
+      },
+      required: ['currentExerciseName'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'add_exercise_to_routine',
+    description:
+      'Add an exercise from the catalog to the user active or next workout routine when asked to add an exercise.',
+    parameters: {
+      type: 'object',
+      properties: {
+        exerciseQuery: {
+          type: 'string',
+          description: 'Name or keyword of the exercise to add (e.g. "face pull", "cable fly").',
+        },
+        targetSets: {
+          type: 'integer',
+          description: 'Number of sets (default 3).',
+        },
+        targetReps: {
+          type: 'string',
+          description: 'Rep range string (e.g. "10 - 12").',
+        },
+      },
+      required: ['exerciseQuery'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'get_overload_recommendations',
+    description:
+      'Inspect recent logged sets and prescribe exact next-session weight/rep targets for the current routine.',
+    parameters: {
+      type: 'object',
+      properties: {},
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'update_joint_constraint',
+    description:
+      'Add or remove a joint protection rule when the user reports joint pain or recovery.',
+    parameters: {
+      type: 'object',
+      properties: {
+        jointArea: {
+          type: 'string',
+          enum: Array.from(VALID_JOINTS),
+          description: 'Joint area to protect or clear.',
+        },
+        action: {
+          type: 'string',
+          enum: ['add', 'remove'],
+          description: 'Whether to add or remove protection.',
+        },
+      },
+      required: ['jointArea', 'action'],
+    },
+  },
+];
+
+interface CoachExecutionContext {
+  userId: string;
+  activeSessionId?: string | null;
+  activeProgram: ProgramHydrated | null;
+  targetRoutineId: string | null;
+  actionsTaken: string[];
+  programMutated: boolean;
+}
+
+async function executeCoachTool(
+  toolName: string,
+  args: Record<string, unknown>,
+  ctx: CoachExecutionContext,
+): Promise<Record<string, unknown>> {
+  const { gym, activeJoints } = await getUserActiveGymAndConstraints(ctx.userId);
+
+  const resolveRoutine = () => {
+    if (!ctx.activeProgram) return null;
+    if (ctx.targetRoutineId) {
+      const explicit = ctx.activeProgram.sessions.find((s) => s.id === ctx.targetRoutineId);
+      if (explicit) return explicit;
+    }
+    return (
+      ctx.activeProgram.sessions.find((s) => !s.isCompleted) ||
+      ctx.activeProgram.sessions[0] ||
+      null
+    );
+  };
+
+  if (toolName === 'get_swap_alternatives') {
+    const query = String(args.exerciseName || '').toLowerCase().trim();
+    const routine = resolveRoutine();
+    if (!routine) return { error: 'No active workout routine found.' };
+
+    const target =
+      routine.exercises.find((e) => e.name.toLowerCase().includes(query)) ||
+      routine.exercises[0];
+    if (!target) return { error: 'No matching exercise found in the current routine.' };
+
+    const allEx = await db
+      .select()
+      .from(exercises)
+      .where(or(isNull(exercises.userId), eq(exercises.userId, ctx.userId)));
+
+    const eligible = allEx.filter(
+      (e) =>
+        e.id !== target.exerciseId &&
+        isEquipmentAvailable(e.requiredEquipment, gym) &&
+        isSafeFromInjuries(e.contraindicatedInjuries, activeJoints),
+    );
+
+    const exact = eligible.filter(
+      (e) =>
+        e.primaryMuscleGroup === target.primaryMuscle &&
+        e.movementPattern === target.movementPattern,
+    );
+    const muscle = eligible.filter(
+      (e) =>
+        e.primaryMuscleGroup === target.primaryMuscle &&
+        !exact.some((x) => x.id === e.id),
+    );
+    const alts = [...exact, ...muscle].slice(0, 3);
+
+    return {
+      replacing: target.name,
+      gymProfile: gym.name,
+      activeJointProtection: activeJoints,
+      alternatives: alts.map((a) => ({
+        id: a.id,
+        name: a.name,
+        equipment: a.requiredEquipment,
+        primaryMuscle: a.primaryMuscleGroup,
+      })),
+    };
+  }
+
+  if (toolName === 'swap_routine_exercise') {
+    const currQuery = String(args.currentExerciseName || '').toLowerCase().trim();
+    const newQuery = String(args.newExerciseName || '').toLowerCase().trim();
+    const applyToProgram = args.applyToProgram !== false;
+
+    const routine = resolveRoutine();
+    if (!routine) return { error: 'No active routine found to swap.' };
+
+    const target = routine.exercises.find(
+      (e) => e.name.toLowerCase().includes(currQuery) || currQuery.includes(e.name.toLowerCase()),
+    );
+    if (!target) {
+      return {
+        error: `Could not find "${args.currentExerciseName}" in ${routine.splitName}. Exercises in routine: ${routine.exercises.map((e) => e.name).join(', ')}`,
+      };
+    }
+
+    const allEx = await db
+      .select()
+      .from(exercises)
+      .where(or(isNull(exercises.userId), eq(exercises.userId, ctx.userId)));
+
+    const eligible = allEx.filter(
+      (e) =>
+        e.id !== target.exerciseId &&
+        isEquipmentAvailable(e.requiredEquipment, gym) &&
+        isSafeFromInjuries(e.contraindicatedInjuries, activeJoints),
+    );
+
+    let chosen = newQuery
+      ? eligible.find((e) => e.name.toLowerCase().includes(newQuery))
+      : undefined;
+
+    if (!chosen) {
+      chosen =
+        eligible.find(
+          (e) =>
+            e.primaryMuscleGroup === target.primaryMuscle &&
+            e.movementPattern === target.movementPattern,
+        ) || eligible.find((e) => e.primaryMuscleGroup === target.primaryMuscle);
+    }
+
+    if (!chosen) {
+      return { error: 'No gym-compatible, injury-safe replacement found.' };
+    }
+
+    if (applyToProgram && ctx.activeProgram) {
+      await db
+        .update(routineExercises)
+        .set({
+          exerciseId: chosen.id,
+          cueNote: chosen.cueNote,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(routineExercises.userId, ctx.userId),
+            eq(routineExercises.exerciseId, target.exerciseId),
+          ),
+        );
+    } else {
+      await db
+        .update(routineExercises)
+        .set({
+          exerciseId: chosen.id,
+          cueNote: chosen.cueNote,
+          updatedAt: new Date(),
+        })
+        .where(eq(routineExercises.id, target.id));
+    }
+
+    ctx.programMutated = true;
+    ctx.actionsTaken.push(`Swapped ${target.name} → ${chosen.name}`);
+
+    return {
+      success: true,
+      swappedFrom: target.name,
+      swappedTo: chosen.name,
+      equipment: chosen.requiredEquipment,
+      appliedToProgram: applyToProgram,
+    };
+  }
+
+  if (toolName === 'add_exercise_to_routine') {
+    const query = String(args.exerciseQuery || '').trim();
+    const routine = resolveRoutine();
+    if (!routine) return { error: 'No active routine found.' };
+
+    const matches = await db
+      .select()
+      .from(exercises)
+      .where(
+        and(
+          or(isNull(exercises.userId), eq(exercises.userId, ctx.userId)),
+          ilike(exercises.name, `%${query}%`),
+        ),
+      )
+      .limit(10);
+
+    const safeMatch =
+      matches.find(
+        (m) =>
+          isEquipmentAvailable(m.requiredEquipment, gym) &&
+          isSafeFromInjuries(m.contraindicatedInjuries, activeJoints),
+      ) || matches[0];
+
+    if (!safeMatch) {
+      return { error: `No exercise matching "${query}" was found in the catalog.` };
+    }
+
+    const [userRow] = await db
+      .select()
+      .from(users)
+      .where(eq(users.id, ctx.userId))
+      .limit(1);
+
+    const startWeight = calculateStartingWeight(
+      safeMatch,
+      gym,
+      userRow?.goal || 'strength',
+      userRow?.experienceLevel || 'intermediate',
+    );
+    const sets = Number(args.targetSets) > 0 ? Number(args.targetSets) : safeMatch.defaultSets;
+    const reps =
+      typeof args.targetReps === 'string' && args.targetReps.trim()
+        ? args.targetReps.trim()
+        : `${safeMatch.defaultRepsMin} - ${safeMatch.defaultRepsMax}`;
+
+    await db.insert(routineExercises).values({
+      routineId: routine.id,
+      exerciseId: safeMatch.id,
+      userId: ctx.userId,
+      sortOrder: routine.exercises.length,
+      targetSets: sets,
+      targetReps: reps,
+      targetWeightKg: startWeight,
+      targetRpe: safeMatch.defaultRpe,
+      cueNote: safeMatch.cueNote,
+      isCompleted: false,
+    });
+
+    ctx.programMutated = true;
+    ctx.actionsTaken.push(`Added ${safeMatch.name} (${sets} × ${reps})`);
+
+    return {
+      success: true,
+      addedExercise: safeMatch.name,
+      routineName: routine.splitName,
+      sets,
+      reps,
+      startingWeightKg: startWeight,
+    };
+  }
+
+  if (toolName === 'get_overload_recommendations') {
+    const routine = resolveRoutine();
+    if (!routine) return { error: 'No active routine found.' };
+
+    const recommendations = [];
+    for (const rx of routine.exercises) {
+      const recentSets = await db
+        .select({ set: sessionSets })
+        .from(sessionSets)
+        .innerJoin(workoutSessions, eq(sessionSets.sessionId, workoutSessions.id))
+        .where(
+          and(
+            eq(workoutSessions.userId, ctx.userId),
+            eq(sessionSets.exerciseId, rx.exerciseId),
+          ),
+        )
+        .orderBy(desc(sessionSets.completedAt))
+        .limit(5);
+
+      const upperRep = parseUpperRepBound(rx.targetReps);
+      const bump =
+        rx.primaryMuscle === 'quads' || rx.primaryMuscle === 'hamstrings' ? 5 : 2.5;
+
+      if (recentSets.length === 0) {
+        recommendations.push({
+          exercise: rx.name,
+          currentTargetKg: rx.targetWeightKg,
+          recommendedKg: rx.targetWeightKg,
+          note: `No logged sets yet — start at ${rx.targetWeightKg} kg for ${rx.targetReps} reps.`,
+        });
+      } else {
+        const avgReps =
+          recentSets.reduce((s, r) => s + r.set.reps, 0) / recentSets.length;
+        const avgRpe =
+          recentSets.reduce((s, r) => s + (r.set.rpe ?? 8), 0) / recentSets.length;
+        const maxWeight = Math.max(...recentSets.map((r) => r.set.weightKg));
+        const readyToIncrease = avgReps >= upperRep && avgRpe <= 8.5;
+        const recWeight = readyToIncrease
+          ? roundToPlateIncrement(maxWeight + bump)
+          : rx.targetWeightKg;
+
+        recommendations.push({
+          exercise: rx.name,
+          currentTargetKg: rx.targetWeightKg,
+          recommendedKg: recWeight,
+          note: readyToIncrease
+            ? `Ready for +${bump} kg (hit ${avgReps.toFixed(1)} avg reps at RPE ${avgRpe.toFixed(1)}).`
+            : `Hold ${rx.targetWeightKg} kg and build toward ${upperRep} clean reps.`,
+        });
+      }
+    }
+
+    return { routine: routine.splitName, recommendations };
+  }
+
+  if (toolName === 'update_joint_constraint') {
+    const jointArea = String(args.jointArea || '').toLowerCase();
+    const action = String(args.action || 'add');
+    if (!VALID_JOINTS.has(jointArea)) {
+      return { error: `Unsupported joint area "${jointArea}".` };
+    }
+
+    if (action === 'add') {
+      const [existing] = await db
+        .select()
+        .from(constraints)
+        .where(
+          and(
+            eq(constraints.userId, ctx.userId),
+            eq(constraints.jointArea, jointArea),
+            isNull(constraints.deletedAt),
+          ),
+        )
+        .limit(1);
+
+      if (!existing) {
+        await db.insert(constraints).values({
+          userId: ctx.userId,
+          jointArea,
+          restrictionType: 'pain',
+          notes: 'Added via Coach Bruno AI chat',
+          isActive: true,
+        });
+      } else {
+        await db
+          .update(constraints)
+          .set({ isActive: true, updatedAt: new Date() })
+          .where(eq(constraints.id, existing.id));
+      }
+      ctx.actionsTaken.push(`Protected ${jointArea}`);
+      return { success: true, protectedJoint: jointArea };
+    }
+
+    await db
+      .update(constraints)
+      .set({ isActive: false, deletedAt: new Date(), updatedAt: new Date() })
+      .where(and(eq(constraints.userId, ctx.userId), eq(constraints.jointArea, jointArea)));
+
+    ctx.actionsTaken.push(`Cleared ${jointArea} restriction`);
+    return { success: true, clearedJoint: jointArea };
+  }
+
+  return { error: `Unknown tool "${toolName}".` };
+}
+
+function buildFallbackReply(params: {
+  category: CoachCategory;
+  name: string;
+  unit: 'kg' | 'lbs';
+  goal: string;
+  gymName: string;
+  injuries: string[];
+  streakDays: number;
+  completedWorkouts: number;
+  totalVolumeKg: number;
+  readinessScore: number;
+  todayExercises: string[];
+}): string {
+  const {
+    category,
+    name,
+    unit,
+    goal,
+    gymName,
+    injuries,
+    streakDays,
+    completedWorkouts,
+    totalVolumeKg,
+    readinessScore,
+    todayExercises,
+  } = params;
+
+  const firstName = name.split(' ')[0] || 'Champ';
+  const injuryNote =
+    injuries.length > 0
+      ? `Active joint protection applied for: ${injuries.join(', ')}.`
+      : 'No active joint restrictions logged.';
+
+  if (category === 'swap') {
+    const exList =
+      todayExercises.length > 0
+        ? `For today's lineup (${todayExercises.slice(0, 3).join(', ')}), tap the Swap icon on any exercise card to see 3 ${gymName}-compatible alternatives.`
+        : `Tap the Swap icon on any exercise card to pick from 3 alternatives calibrated for ${gymName}.`;
+    return `${exList}\n\n${injuryNote}`;
+  }
+
+  if (category === 'overload') {
+    const incUpper = unit === 'kg' ? '2.5 kg' : '5 lbs';
+    const incLower = unit === 'kg' ? '5 kg' : '10 lbs';
+    return `Progression check for ${firstName} (${completedWorkouts} sessions, ${totalVolumeKg.toLocaleString()} kg logged):\n\n• Upper Body Compounds: Add ${incUpper} once you hit the top of your target rep range cleanly at RPE <= 8.5.\n• Lower Body Compounds: Micro-load ${incLower} when bar speed stays crisp.\n\nKeep eccentric reps controlled (2–3s) so connective tissue adapts smoothly.`;
+  }
+
+  if (category === 'form') {
+    return `Key biomechanics cues for your ${goal} block:\n\n• Brace 360° into your diaphragm before every heavy rep.\n• Keep shoulders packed down and back on presses and pulls.\n• Control the lowering phase for 2 full seconds instead of bouncing out of the bottom.\n\n${injuryNote}`;
+  }
+
+  if (category === 'recovery') {
+    return `Recovery readiness: ${readinessScore}/100 (${streakDays}-day streak, ${completedWorkouts} completed workouts).\n\n${
+      readinessScore < 70
+        ? 'Your recent RPE/soreness indicates accumulated fatigue — consider dropping working weights by 30% for a recovery session today.'
+        : 'Systemic readiness is solid! Aim for 7.5+ hours of sleep and 1.6–2.2g protein/kg bodyweight to maximize recovery.'
+    }`;
+  }
+
+  return `Hey ${firstName}! You're on a ${streakDays}-day streak with ${completedWorkouts} logged sessions in ${gymName}.\n\n${
+    todayExercises.length > 0
+      ? `Today's focus includes ${todayExercises.slice(0, 3).join(', ')}. Ask me about machine swaps, weight increases, form cues, or recovery!`
+      : 'Ask me about exercise swaps, progressive overload targets, joint-safe form cues, or recovery!'
+  }`;
+}
+
+export async function runCoachChatTurn(params: {
+  userId: string;
+  userMessage: string;
+  context?: Record<string, unknown>;
+}) {
+  const category = classifyQuery(params.userMessage);
+  const requestedSessionId =
+    typeof params.context?.activeSessionId === 'string'
+      ? params.context.activeSessionId
+      : null;
+
+  const [
+    [userRow],
+    { gym, activeJoints },
+    snapshot,
+    recovery,
+    activeProgram,
+    [latestBmi],
+    recentHistory,
+  ] = await Promise.all([
+    db.select().from(users).where(eq(users.id, params.userId)).limit(1),
+    getUserActiveGymAndConstraints(params.userId),
+    getUserAnalyticsSnapshot(params.userId),
+    getRecoverySummaryForUser(params.userId),
+    getActiveProgramForUser(params.userId),
+    db
+      .select()
+      .from(bmiLogs)
+      .where(eq(bmiLogs.userId, params.userId))
+      .orderBy(desc(bmiLogs.loggedAt))
+      .limit(1),
+    db
+      .select()
+      .from(coachMessages)
+      .where(eq(coachMessages.userId, params.userId))
+      .orderBy(desc(coachMessages.createdAt))
+      .limit(12),
+  ]);
+
+  const orderedHistory = [...recentHistory].reverse();
+  const prevInteractionId =
+    [...orderedHistory]
+      .reverse()
+      .find((m) => m.sender === 'bruno' && m.interactionId)?.interactionId || undefined;
+
+  const targetRoutine =
+    (requestedSessionId &&
+      activeProgram?.sessions.find((s) => s.id === requestedSessionId)) ||
+    activeProgram?.sessions.find((s) => !s.isCompleted) ||
+    activeProgram?.sessions[0] ||
+    null;
+
+  const todayExercisesText = targetRoutine
+    ? targetRoutine.exercises
+        .map(
+          (e) =>
+            `${e.name} (${e.targetSets}×${e.targetReps} @ ${e.targetWeightKg}kg${e.isCompleted ? ', DONE' : ''})`,
+        )
+        .join('; ')
+    : 'None scheduled';
+
+  const recentWorkoutsText =
+    snapshot.recentSessions.length > 0
+      ? snapshot.recentSessions
+          .slice(0, 4)
+          .map(
+            (s) =>
+              `${s.splitName}: ${s.totalVolumeKg}kg, RPE ${s.perceivedRpe ?? '-'}, soreness=${s.jointSoreness ?? 'none'}`,
+          )
+          .join(' | ')
+      : 'No completed workouts logged yet';
+
+  const systemInstruction = [
+    'You are Coach Bruno, a concise, encouraging, biomechanics-savvy AI strength & hypertrophy coach inside the Bruno AI Gym Buddy mobile app.',
+    `Athlete Profile: Name=${userRow?.name || 'Athlete'}, Goal=${userRow?.goal || 'strength'}, Experience=${userRow?.experienceLevel || 'intermediate'}, Unit=${userRow?.unit || 'kg'}, DaysPerWeek=${userRow?.daysPerWeek ?? 4}, SessionDuration=${userRow?.sessionDurationMinutes ?? 45}min.`,
+    latestBmi
+      ? `Latest Body Metrics: BMI=${latestBmi.bmi} (${latestBmi.category}), Weight=${latestBmi.weightKg}kg, Height=${latestBmi.heightCm}cm.`
+      : 'Body Metrics: Not logged yet.',
+    `Active Gym: ${gym.name} (${gym.environmentType}), maxDumbbell=${gym.maxDumbbellWeightKg ?? 25}kg, barbell=${gym.hasBarbell}, squatRack=${gym.hasSquatRack}, cables=${gym.hasCableStack}, smith=${gym.hasSmithMachine}, pullupBar=${gym.hasPullupBar}.`,
+    `Active Joint Constraints (MUST RESPECT): ${activeJoints.length > 0 ? activeJoints.join(', ') : 'None'}.`,
+    `Analytics Summary: ${snapshot.completedWorkoutsCount} workouts completed, ${snapshot.totalVolumeKg} kg total volume, ${snapshot.currentStreakDays}-day streak, recovery readiness=${recovery.readinessScore}/100 (deloadNeeded=${recovery.isDeloadNeeded}).`,
+    `Recent Workouts: ${recentWorkoutsText}.`,
+    `Current/Next Routine (${targetRoutine?.splitName || 'N/A'}): ${todayExercisesText}.`,
+    'You have live tools to inspect swap alternatives, actually swap exercises in the routine, add exercises from the catalog, fetch overload recommendations, and update joint injury constraints. Call them whenever the user asks to swap, add, protect a joint, or check exact weight progression.',
+    'Keep answers crisp, practical, bulleted when helpful, and under 160 words. Always match the user unit preference (kg or lbs).',
+  ].join('\n');
+
+  const execCtx: CoachExecutionContext = {
+    userId: params.userId,
+    activeSessionId: requestedSessionId,
+    activeProgram,
+    targetRoutineId: targetRoutine?.id ?? null,
+    actionsTaken: [],
+    programMutated: false,
+  };
+
+  let aiReply: string | null = null;
+  let finalInteractionId: string | null = null;
+  let aiPowered = false;
+
+  if (env.GEMINI_API_KEY) {
+    try {
+      const ai = new GoogleGenAI({ apiKey: env.GEMINI_API_KEY });
+
+      const buildFallbackTranscriptPrompt = () => {
+        if (orderedHistory.length === 0) return params.userMessage;
+        const transcript = orderedHistory
+          .slice(-8)
+          .map((m) => `${m.sender === 'user' ? 'User' : 'Coach Bruno'}: ${m.message}`)
+          .join('\n');
+        return `Recent Conversation:\n${transcript}\n\nLatest User Message: ${params.userMessage}`;
+      };
+
+      let interaction: GoogleGenAIInteraction;
+      try {
+        interaction = await ai.interactions.create({
+          model: COACH_MODEL,
+          system_instruction: systemInstruction,
+          tools: COACH_TOOLS,
+          ...(prevInteractionId
+            ? {
+                previous_interaction_id: prevInteractionId,
+                input: params.userMessage,
+              }
+            : {
+                input: buildFallbackTranscriptPrompt(),
+              }),
+        });
+      } catch (err) {
+        // Retry cleanly without previous_interaction_id if interaction expired or store window lapsed
+        if (prevInteractionId) {
+          interaction = await ai.interactions.create({
+            model: COACH_MODEL,
+            system_instruction: systemInstruction,
+            tools: COACH_TOOLS,
+            input: buildFallbackTranscriptPrompt(),
+          });
+        } else {
+          throw err;
+        }
+      }
+
+      // Function calling execution loop (up to 4 hops)
+      for (let hop = 0; hop < 4; hop++) {
+        const callSteps = (interaction.steps || []).filter(
+          (step) => step.type === 'function_call',
+        );
+        if (callSteps.length === 0) break;
+
+        const toolResults = [];
+        for (const callStep of callSteps) {
+          if (callStep.type !== 'function_call') continue;
+          const result = await executeCoachTool(
+            callStep.name,
+            callStep.arguments || {},
+            execCtx,
+          );
+          toolResults.push({
+            type: 'function_result' as const,
+            name: callStep.name,
+            call_id: callStep.id,
+            result: JSON.stringify(result),
+          });
+        }
+
+        interaction = await ai.interactions.create({
+          model: COACH_MODEL,
+          system_instruction: systemInstruction,
+          tools: COACH_TOOLS,
+          previous_interaction_id: interaction.id,
+          input: toolResults,
+        });
+      }
+
+      const textOut = interaction.output_text?.trim();
+      if (textOut) {
+        aiReply = textOut;
+        finalInteractionId = interaction.id;
+        aiPowered = true;
+      }
+    } catch (err) {
+      console.warn('[CoachService] Gemini Interactions call failed, using fallback:', err);
+    }
+  }
+
+  if (!aiReply) {
+    aiReply = buildFallbackReply({
+      category,
+      name: userRow?.name || 'Champ',
+      unit: userRow?.unit || 'kg',
+      goal: userRow?.goal || 'strength',
+      gymName: gym.name,
+      injuries: activeJoints,
+      streakDays: snapshot.currentStreakDays,
+      completedWorkouts: snapshot.completedWorkoutsCount,
+      totalVolumeKg: snapshot.totalVolumeKg,
+      readinessScore: recovery.readinessScore,
+      todayExercises: targetRoutine?.exercises.map((e) => e.name) || [],
+    });
+  }
+
+  const [savedUserMsg] = await db
+    .insert(coachMessages)
+    .values({
+      userId: params.userId,
+      sender: 'user',
+      message: params.userMessage,
+      category: 'general',
+    })
+    .returning();
+
+  const [savedBrunoMsg] = await db
+    .insert(coachMessages)
+    .values({
+      userId: params.userId,
+      sender: 'bruno',
+      message: aiReply,
+      category,
+      interactionId: finalInteractionId,
+    })
+    .returning();
+
+  let updatedProgram: ProgramHydrated | null = null;
+  if (execCtx.programMutated && activeProgram) {
+    updatedProgram = await hydrateProgram(activeProgram.id);
+  }
+
+  return {
+    reply: aiReply,
+    category,
+    userMessage: savedUserMsg,
+    brunoMessage: savedBrunoMsg,
+    aiPowered,
+    mode: aiPowered ? ('gemini_live' as const) : ('coach_rules' as const),
+    model: aiPowered ? COACH_MODEL : 'rule-engine',
+    actionsTaken: execCtx.actionsTaken,
+    updatedProgram,
+  };
+}

@@ -231,8 +231,11 @@ export async function ensureSchemaReady(): Promise<void> {
       sender text NOT NULL,
       message text NOT NULL,
       category text NOT NULL DEFAULT 'general',
+      interaction_id text,
       created_at timestamptz NOT NULL DEFAULT now()
     );
+
+    ALTER TABLE coach_messages ADD COLUMN IF NOT EXISTS interaction_id text;
 
     CREATE INDEX IF NOT EXISTS coach_messages_user_id_idx ON coach_messages(user_id);
   `);
