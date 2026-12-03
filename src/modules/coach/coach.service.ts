@@ -527,42 +527,61 @@ async function executeCoachTool(
 }
 
 function buildFallbackReply(params: {
+  query: string;
   category: CoachCategory;
   name: string;
   unit: 'kg' | 'lbs';
   goal: string;
+  experienceLevel: string;
+  daysPerWeek: number;
+  sessionDurationMinutes: number;
   gymName: string;
   injuries: string[];
   streakDays: number;
   completedWorkouts: number;
   totalVolumeKg: number;
   readinessScore: number;
-  todayExercises: string[];
+  bmi?: number | null;
+  bmiCategory?: string | null;
+  weightKg?: number | null;
+  heightCm?: number | null;
+  todayExercises: Array<{ name: string; targetSets: number; targetReps: string; targetWeightKg: number }>;
 }): string {
   const {
+    query,
     category,
     name,
     unit,
     goal,
+    experienceLevel,
+    daysPerWeek,
+    sessionDurationMinutes,
     gymName,
     injuries,
     streakDays,
     completedWorkouts,
     totalVolumeKg,
     readinessScore,
+    bmi,
+    bmiCategory,
+    weightKg,
+    heightCm,
     todayExercises,
   } = params;
 
   const firstName = name.split(' ')[0] || 'Champ';
+  const q = query.toLowerCase();
+  const formatWt = (kg: number) =>
+    unit === 'lbs' ? `${Math.round(kg * 2.20462)} lbs` : `${kg} kg`;
   const injuryNote =
     injuries.length > 0
-      ? `Active joint protection applied for: ${injuries.join(', ')}.`
+      ? `Joint Protection (${injuries.join(', ')}): All loads & exercises filtered for safety.`
       : 'No active joint restrictions logged.';
 
   if (category === 'swap') {
     const exList =
       todayExercises.length > 0
-        ? `For today's lineup (${todayExercises.slice(0, 3).join(', ')}), tap the Swap icon on any exercise card to see 3 ${gymName}-compatible alternatives.`
+        ? `For today's lineup (${todayExercises.slice(0, 3).map((e) => e.name).join(', ')}), tap the Swap icon on any exercise card to pick from 3 ${gymName}-compatible alternatives.`
         : `Tap the Swap icon on any exercise card to pick from 3 alternatives calibrated for ${gymName}.`;
     return `${exList}\n\n${injuryNote}`;
   }
@@ -570,11 +589,15 @@ function buildFallbackReply(params: {
   if (category === 'overload') {
     const incUpper = unit === 'kg' ? '2.5 kg' : '5 lbs';
     const incLower = unit === 'kg' ? '5 kg' : '10 lbs';
-    return `Progression check for ${firstName} (${completedWorkouts} sessions, ${totalVolumeKg.toLocaleString()} kg logged):\n\n• Upper Body Compounds: Add ${incUpper} once you hit the top of your target rep range cleanly at RPE <= 8.5.\n• Lower Body Compounds: Micro-load ${incLower} when bar speed stays crisp.\n\nKeep eccentric reps controlled (2–3s) so connective tissue adapts smoothly.`;
+    const topEx = todayExercises[0];
+    const targetLine = topEx
+      ? `• Next Priority (${topEx.name}): Current ${formatWt(topEx.targetWeightKg)} (${topEx.targetSets}×${topEx.targetReps}) → aim to hit top reps cleanly at RPE ≤ 8.5 before bumping load.\n`
+      : '';
+    return `Progression check for ${firstName} (${completedWorkouts} sessions, ${formatWt(totalVolumeKg)} total tonnage):\n\n${targetLine}• Upper Compounds: +${incUpper} when reps hit ceiling cleanly.\n• Lower Compounds: +${incLower} when bar speed stays crisp.\n• Readiness: ${readinessScore}/100.`;
   }
 
   if (category === 'form') {
-    return `Key biomechanics cues for your ${goal} block:\n\n• Brace 360° into your diaphragm before every heavy rep.\n• Keep shoulders packed down and back on presses and pulls.\n• Control the lowering phase for 2 full seconds instead of bouncing out of the bottom.\n\n${injuryNote}`;
+    return `Key biomechanics cues for your ${goal} (${experienceLevel}) block:\n\n• Brace 360° into your diaphragm before every heavy rep.\n• Keep shoulders packed down and back on presses and pulls.\n• Control the lowering phase for 2 full seconds instead of bouncing out of the bottom.\n\n${injuryNote}`;
   }
 
   if (category === 'recovery') {
@@ -585,10 +608,49 @@ function buildFallbackReply(params: {
     }`;
   }
 
-  return `Hey ${firstName}! You're on a ${streakDays}-day streak with ${completedWorkouts} logged sessions in ${gymName}.\n\n${
+  const metricParts: string[] = [];
+  if (bmi && weightKg && heightCm) {
+    const proteinTarget = Math.round(weightKg * 1.8);
+    metricParts.push(
+      `• Body Metrics: ${formatWt(weightKg)}, ${heightCm} cm, BMI ${bmi} (${bmiCategory || 'logged'}) → target ~${proteinTarget}g protein/day.`,
+    );
+  } else {
+    metricParts.push(
+      '• Body Metrics: Log your weight & height in Profile → BMI Calculator so I can calibrate protein and calorie targets.',
+    );
+  }
+
+  if (
+    q.includes('suggest') ||
+    q.includes('best') ||
+    q.includes('recommend') ||
+    q.includes('metric') ||
+    q.includes('profile') ||
+    q.includes('bmi') ||
+    q.includes('plan') ||
+    q.includes('advice')
+  ) {
+    const goalGuidance =
+      goal === 'strength'
+        ? 'Prioritize 3–6 rep heavy compounds with 2.5–3 min rest before accessories.'
+        : goal === 'muscle'
+          ? 'Push 8–12 rep sets within 1–2 reps of failure with slow 3s eccentrics.'
+          : goal === 'recomp'
+            ? 'Pair heavy primary lifts with high-density metabolic finishers & ~1.8–2g/kg protein.'
+            : 'Keep rest periods 45–60s across 12–15 rep circuits to build stamina & work capacity.';
+
+    const sessionLine =
+      todayExercises.length > 0
+        ? `• Next Session (${sessionDurationMinutes} min): Start strong on ${todayExercises[0].name} at ${formatWt(todayExercises[0].targetWeightKg)} (${todayExercises[0].targetSets}×${todayExercises[0].targetReps}).`
+        : `• Schedule: ${daysPerWeek} days/week • ${sessionDurationMinutes} min in ${gymName}.`;
+
+    return `Personalized Suggestions for ${firstName} (${experienceLevel} • ${goal.toUpperCase()}):\n\n• Training Focus: ${goalGuidance}\n${sessionLine}\n${metricParts[0]}\n• Progress & Readiness: ${completedWorkouts} workouts, ${streakDays}-day streak, ${readinessScore}/100 readiness. ${injuryNote}`;
+  }
+
+  return `Hey ${firstName}! Here's your snapshot (${experienceLevel} • ${goal}, ${daysPerWeek}d/wk in ${gymName}):\n\n${metricParts[0]}\n• Progress: ${completedWorkouts} sessions (${streakDays}-day streak), ${readinessScore}/100 readiness.\n${
     todayExercises.length > 0
-      ? `Today's focus includes ${todayExercises.slice(0, 3).join(', ')}. Ask me about machine swaps, weight increases, form cues, or recovery!`
-      : 'Ask me about exercise swaps, progressive overload targets, joint-safe form cues, or recovery!'
+      ? `• Up Next: ${todayExercises.slice(0, 3).map((e) => e.name).join(', ')}. Ask me for best suggestions, swaps, weight increases, or recovery!`
+      : 'Ask me for best suggestions based on your metrics, exercise swaps, weight targets, or recovery!'
   }`;
 }
 
@@ -779,17 +841,31 @@ export async function runCoachChatTurn(params: {
 
   if (!aiReply) {
     aiReply = buildFallbackReply({
+      query: params.userMessage,
       category,
       name: userRow?.name || 'Champ',
       unit: userRow?.unit || 'kg',
       goal: userRow?.goal || 'strength',
+      experienceLevel: userRow?.experienceLevel || 'intermediate',
+      daysPerWeek: userRow?.daysPerWeek ?? 4,
+      sessionDurationMinutes: userRow?.sessionDurationMinutes ?? 45,
       gymName: gym.name,
       injuries: activeJoints,
       streakDays: snapshot.currentStreakDays,
       completedWorkouts: snapshot.completedWorkoutsCount,
       totalVolumeKg: snapshot.totalVolumeKg,
       readinessScore: recovery.readinessScore,
-      todayExercises: targetRoutine?.exercises.map((e) => e.name) || [],
+      bmi: latestBmi?.bmi ?? null,
+      bmiCategory: latestBmi?.category ?? null,
+      weightKg: latestBmi?.weightKg ?? userRow?.weightKg ?? null,
+      heightCm: latestBmi?.heightCm ?? userRow?.heightCm ?? null,
+      todayExercises:
+        targetRoutine?.exercises.map((e) => ({
+          name: e.name,
+          targetSets: e.targetSets,
+          targetReps: e.targetReps,
+          targetWeightKg: e.targetWeightKg,
+        })) || [],
     });
   }
 
