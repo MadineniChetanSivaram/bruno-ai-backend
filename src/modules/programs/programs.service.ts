@@ -114,7 +114,7 @@ export async function getUserActiveGymAndConstraints(
 
   return {
     gym,
-    activeJoints: activeConstraints.map((c) => c.jointArea),
+    activeJoints: Array.from(new Set(activeConstraints.map((c) => c.jointArea))),
   };
 }
 
