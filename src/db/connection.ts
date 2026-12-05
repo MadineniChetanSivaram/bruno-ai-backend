@@ -15,6 +15,9 @@ const isLocalhost =
 
 const pool = new Pool({
   connectionString,
+  min: 2,
+  max: 10,
+  idleTimeoutMillis: 30_000,
   ...(isLocalhost ? {} : { ssl: { rejectUnauthorized: false } }),
   ...(schema ? { options: `-c search_path=${schema}` } : {}),
 });

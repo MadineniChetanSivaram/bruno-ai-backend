@@ -1,7 +1,7 @@
 import { GoogleGenAI, type GoogleGenAIInteraction } from '@google/genai';
 import { and, asc, desc, eq, ilike, isNull, or } from 'drizzle-orm';
 import { env } from '../../config/env.js';
-import { db } from '../../db/connection.js';
+import { db, pool } from '../../db/connection.js';
 import {
   bmiLogs,
   coachMessages,
@@ -20,8 +20,7 @@ import {
   parseUpperRepBound,
   roundToPlateIncrement,
 } from '../../services/biomechanics.js';
-import { getUserAnalyticsSnapshot } from '../analytics/analytics.routes.js';
-import { getRecoverySummaryForUser } from '../overload/overload.routes.js';
+import { computeStreakDays } from '../analytics/analytics.routes.js';
 import {
   getActiveProgramForUser,
   getUserActiveGymAndConstraints,
@@ -211,6 +210,7 @@ interface CoachExecutionContext {
   userId: string;
   activeSessionId?: string | null;
   activeProgram: ProgramHydrated | null;
+  activeProgramLoaded: boolean;
   targetRoutineId: string | null;
   actionsTaken: string[];
   programMutated: boolean;
@@ -223,7 +223,11 @@ async function executeCoachTool(
 ): Promise<Record<string, unknown>> {
   const { gym, activeJoints } = await getUserActiveGymAndConstraints(ctx.userId);
 
-  const resolveRoutine = () => {
+  const resolveRoutine = async () => {
+    if (!ctx.activeProgramLoaded) {
+      ctx.activeProgram = await getActiveProgramForUser(ctx.userId);
+      ctx.activeProgramLoaded = true;
+    }
     if (!ctx.activeProgram) return null;
     if (ctx.targetRoutineId) {
       const explicit = ctx.activeProgram.sessions.find((s) => s.id === ctx.targetRoutineId);
@@ -238,7 +242,7 @@ async function executeCoachTool(
 
   if (toolName === 'get_swap_alternatives') {
     const query = String(args.exerciseName || '').toLowerCase().trim();
-    const routine = resolveRoutine();
+    const routine = await resolveRoutine();
     if (!routine) return { error: 'No active workout routine found.' };
 
     const target =
@@ -288,7 +292,7 @@ async function executeCoachTool(
     const newQuery = String(args.newExerciseName || '').toLowerCase().trim();
     const applyToProgram = args.applyToProgram !== false;
 
-    const routine = resolveRoutine();
+    const routine = await resolveRoutine();
     if (!routine) return { error: 'No active routine found to swap.' };
 
     const target = routine.exercises.find(
@@ -368,7 +372,7 @@ async function executeCoachTool(
 
   if (toolName === 'add_exercise_to_routine') {
     const query = String(args.exerciseQuery || '').trim();
-    const routine = resolveRoutine();
+    const routine = await resolveRoutine();
     if (!routine) return { error: 'No active routine found.' };
 
     const matches = await db
@@ -438,7 +442,7 @@ async function executeCoachTool(
   }
 
   if (toolName === 'get_overload_recommendations') {
-    const routine = resolveRoutine();
+    const routine = await resolveRoutine();
     if (!routine) return { error: 'No active routine found.' };
 
     const recommendations = [];
@@ -681,46 +685,204 @@ export async function runCoachChatTurn(params: {
       ? params.context.activeSessionId
       : null;
 
-  const [
-    [userRow],
-    { gym, activeJoints },
-    snapshot,
-    recovery,
-    activeProgram,
-    [latestBmi],
-    recentHistory,
-  ] = await Promise.all([
-    db.select().from(users).where(eq(users.id, params.userId)).limit(1),
-    getUserActiveGymAndConstraints(params.userId),
-    getUserAnalyticsSnapshot(params.userId),
-    getRecoverySummaryForUser(params.userId),
-    getActiveProgramForUser(params.userId),
-    db
-      .select()
-      .from(bmiLogs)
-      .where(eq(bmiLogs.userId, params.userId))
-      .orderBy(desc(bmiLogs.loggedAt))
-      .limit(1),
-    db
-      .select()
-      .from(coachMessages)
-      .where(eq(coachMessages.userId, params.userId))
-      .orderBy(desc(coachMessages.createdAt))
-      .limit(12),
-  ]);
+  const coachContextRes = await pool.query<{
+    user_row: {
+      name: string | null;
+      goal: string | null;
+      experience_level: string | null;
+      unit: string | null;
+      days_per_week: number | null;
+      session_duration_minutes: number | null;
+      weight_kg: number | null;
+      height_cm: number | null;
+    } | null;
+    gym_row: {
+      name: string;
+      environment_type: string;
+      max_dumbbell_weight_kg: number | null;
+      has_barbell: boolean;
+      has_squat_rack: boolean;
+      has_cable_stack: boolean;
+      has_smith_machine: boolean;
+      has_pullup_bar: boolean;
+    } | null;
+    active_joints: string[];
+    latest_bmi: {
+      bmi: number;
+      category: string;
+      weight_kg: number;
+      height_cm: number;
+    } | null;
+    completed_sessions: Array<{
+      split_name: string;
+      total_volume_kg: number | null;
+      perceived_rpe: number | null;
+      joint_soreness: string | null;
+      completed_at: string | null;
+      started_at: string;
+    }>;
+    recent_history: Array<{
+      sender: string;
+      message: string;
+      interaction_id: string | null;
+    }>;
+    target_routine: {
+      id: string;
+      split_name: string;
+      exercises: Array<{
+        name: string;
+        targetSets: number;
+        targetReps: string;
+        targetWeightKg: number;
+        isCompleted: boolean;
+      }>;
+    } | null;
+  }>(
+    `WITH
+      u AS (
+        SELECT name, goal, experience_level, unit, days_per_week, session_duration_minutes, weight_kg, height_cm
+        FROM users WHERE id = $1 LIMIT 1
+      ),
+      g AS (
+        SELECT name, environment_type, max_dumbbell_weight_kg, has_barbell, has_squat_rack, has_cable_stack, has_smith_machine, has_pullup_bar
+        FROM gym_profiles
+        WHERE user_id = $1 AND deleted_at IS NULL
+        ORDER BY is_default DESC, created_at DESC
+        LIMIT 1
+      ),
+      c AS (
+        SELECT COALESCE(json_agg(DISTINCT joint_area), '[]'::json) AS joints
+        FROM constraints
+        WHERE user_id = $1 AND is_active = true AND deleted_at IS NULL
+      ),
+      b AS (
+        SELECT bmi, category, weight_kg, height_cm
+        FROM bmi_logs
+        WHERE user_id = $1
+        ORDER BY logged_at DESC
+        LIMIT 1
+      ),
+      ws AS (
+        SELECT split_name, total_volume_kg, perceived_rpe, joint_soreness, completed_at, started_at
+        FROM workout_sessions
+        WHERE user_id = $1 AND status = 'completed'
+        ORDER BY completed_at DESC NULLS LAST
+      ),
+      cm AS (
+        SELECT sender, message, interaction_id
+        FROM coach_messages
+        WHERE user_id = $1
+        ORDER BY created_at DESC
+        LIMIT 12
+      ),
+      ap AS (
+        SELECT id
+        FROM programs
+        WHERE user_id = $1 AND is_active = true AND deleted_at IS NULL
+        ORDER BY created_at DESC
+        LIMIT 1
+      ),
+      tr AS (
+        SELECT r.id, r.split_name
+        FROM routines r
+        JOIN ap ON r.program_id = ap.id
+        ORDER BY
+          CASE WHEN $2::uuid IS NOT NULL AND r.id = $2::uuid THEN 0 ELSE 1 END,
+          r.is_completed ASC,
+          r.week_number ASC,
+          r.day_number ASC
+        LIMIT 1
+      ),
+      trex AS (
+        SELECT COALESCE(
+          json_agg(
+            json_build_object(
+              'name', e.name,
+              'targetSets', rx.target_sets,
+              'targetReps', rx.target_reps,
+              'targetWeightKg', rx.target_weight_kg,
+              'isCompleted', rx.is_completed
+            )
+            ORDER BY rx.sort_order ASC, rx.created_at ASC
+          ),
+          '[]'::json
+        ) AS items
+        FROM routine_exercises rx
+        JOIN exercises e ON rx.exercise_id = e.id
+        JOIN tr ON rx.routine_id = tr.id
+      )
+    SELECT
+      (SELECT row_to_json(u) FROM u) AS user_row,
+      (SELECT row_to_json(g) FROM g) AS gym_row,
+      (SELECT joints FROM c) AS active_joints,
+      (SELECT row_to_json(b) FROM b) AS latest_bmi,
+      (SELECT COALESCE(json_agg(ws), '[]'::json) FROM ws) AS completed_sessions,
+      (SELECT COALESCE(json_agg(cm), '[]'::json) FROM cm) AS recent_history,
+      (SELECT CASE WHEN tr.id IS NULL THEN NULL ELSE json_build_object('id', tr.id, 'split_name', tr.split_name, 'exercises', trex.items) END FROM tr, trex) AS target_routine`,
+    [params.userId, requestedSessionId],
+  );
 
-  const orderedHistory = [...recentHistory].reverse();
+  const row = coachContextRes.rows[0];
+  const userRow = row?.user_row;
+  const activeJoints = row?.active_joints || [];
+  let gym = row?.gym_row
+    ? {
+        name: row.gym_row.name,
+        environmentType: row.gym_row.environment_type,
+        maxDumbbellWeightKg: row.gym_row.max_dumbbell_weight_kg,
+        hasBarbell: row.gym_row.has_barbell,
+        hasSquatRack: row.gym_row.has_squat_rack,
+        hasCableStack: row.gym_row.has_cable_stack,
+        hasSmithMachine: row.gym_row.has_smith_machine,
+        hasPullupBar: row.gym_row.has_pullup_bar,
+      }
+    : null;
+  if (!gym) {
+    const fallbackCtx = await getUserActiveGymAndConstraints(params.userId);
+    gym = fallbackCtx.gym;
+  }
+
+  const completedSessions = row?.completed_sessions || [];
+  const totalVolumeKg = Math.round(
+    completedSessions.reduce((sum, s) => sum + (s.total_volume_kg || 0), 0),
+  );
+  const completedWorkoutsCount = completedSessions.length;
+  const currentStreakDays = computeStreakDays(
+    completedSessions
+      .map((s) => (s.completed_at ? new Date(s.completed_at) : new Date(s.started_at)))
+      .filter(Boolean),
+  );
+  const recentRecoverySessions = completedSessions.slice(0, 6);
+  const rpeValues = recentRecoverySessions
+    .map((s) => s.perceived_rpe)
+    .filter((v): v is number => v !== null && v !== undefined);
+  const averageRpe =
+    rpeValues.length > 0
+      ? rpeValues.reduce((a, b) => a + b, 0) / rpeValues.length
+      : 7.5;
+  const hasSevere = recentRecoverySessions.some((s) => s.joint_soreness === 'severe');
+  const moderateCount = recentRecoverySessions.filter((s) => s.joint_soreness === 'moderate').length;
+  const isDeloadNeeded =
+    recentRecoverySessions.length > 0 &&
+    (hasSevere || (averageRpe >= 9.2 && recentRecoverySessions.length >= 3));
+  let readinessScore =
+    recentRecoverySessions.length === 0
+      ? 100
+      : 95 - Math.max(0, (averageRpe - 7) * 8);
+  if (recentRecoverySessions.length > 0) {
+    if (hasSevere) readinessScore -= 25;
+    else if (moderateCount >= 2) readinessScore -= 12;
+    readinessScore = Math.max(35, Math.min(100, Math.round(readinessScore)));
+  }
+
+  const orderedHistory = [...(row?.recent_history || [])].reverse();
   const prevInteractionId =
     [...orderedHistory]
       .reverse()
-      .find((m) => m.sender === 'bruno' && m.interactionId)?.interactionId || undefined;
+      .find((m) => m.sender === 'bruno' && m.interaction_id)?.interaction_id || undefined;
 
-  const targetRoutine =
-    (requestedSessionId &&
-      activeProgram?.sessions.find((s) => s.id === requestedSessionId)) ||
-    activeProgram?.sessions.find((s) => !s.isCompleted) ||
-    activeProgram?.sessions[0] ||
-    null;
+  const targetRoutine = row?.target_routine || null;
+  const latestBmi = row?.latest_bmi || null;
 
   const todayExercisesText = targetRoutine
     ? targetRoutine.exercises
@@ -732,27 +894,33 @@ export async function runCoachChatTurn(params: {
     : 'None scheduled';
 
   const recentWorkoutsText =
-    snapshot.recentSessions.length > 0
-      ? snapshot.recentSessions
+    completedSessions.length > 0
+      ? completedSessions
           .slice(0, 4)
           .map(
             (s) =>
-              `${s.splitName}: ${s.totalVolumeKg}kg, RPE ${s.perceivedRpe ?? '-'}, soreness=${s.jointSoreness ?? 'none'}`,
+              `${s.split_name}: ${s.total_volume_kg || 0}kg, RPE ${s.perceived_rpe ?? '-'}, soreness=${s.joint_soreness ?? 'none'}`,
           )
           .join(' | ')
       : 'No completed workouts logged yet';
 
+  const userGoal = userRow?.goal || 'strength';
+  const userExp = userRow?.experience_level || 'intermediate';
+  const userUnit = (userRow?.unit === 'lbs' ? 'lbs' : 'kg') as 'kg' | 'lbs';
+  const daysPerWeek = userRow?.days_per_week ?? 4;
+  const sessionDuration = userRow?.session_duration_minutes ?? 45;
+
   const systemInstruction = [
     'You are Coach Bruno, a concise, encouraging, biomechanics-savvy AI strength & hypertrophy coach inside the Bruno AI Gym Buddy mobile app.',
-    `Athlete Profile: Name=${userRow?.name || 'Athlete'}, Goal=${userRow?.goal || 'strength'}, Experience=${userRow?.experienceLevel || 'intermediate'}, Unit=${userRow?.unit || 'kg'}, DaysPerWeek=${userRow?.daysPerWeek ?? 4}, SessionDuration=${userRow?.sessionDurationMinutes ?? 45}min.`,
+    `Athlete Profile: Name=${userRow?.name || 'Athlete'}, Goal=${userGoal}, Experience=${userExp}, Unit=${userUnit}, DaysPerWeek=${daysPerWeek}, SessionDuration=${sessionDuration}min.`,
     latestBmi
-      ? `Latest Body Metrics: BMI=${latestBmi.bmi} (${latestBmi.category}), Weight=${latestBmi.weightKg}kg, Height=${latestBmi.heightCm}cm.`
+      ? `Latest Body Metrics: BMI=${latestBmi.bmi} (${latestBmi.category}), Weight=${latestBmi.weight_kg}kg, Height=${latestBmi.height_cm}cm.`
       : 'Body Metrics: Not logged yet.',
     `Active Gym: ${gym.name} (${gym.environmentType}), maxDumbbell=${gym.maxDumbbellWeightKg ?? 25}kg, barbell=${gym.hasBarbell}, squatRack=${gym.hasSquatRack}, cables=${gym.hasCableStack}, smith=${gym.hasSmithMachine}, pullupBar=${gym.hasPullupBar}.`,
     `Active Joint Constraints (MUST RESPECT): ${activeJoints.length > 0 ? activeJoints.join(', ') : 'None'}.`,
-    `Analytics Summary: ${snapshot.completedWorkoutsCount} workouts completed, ${snapshot.totalVolumeKg} kg total volume, ${snapshot.currentStreakDays}-day streak, recovery readiness=${recovery.readinessScore}/100 (deloadNeeded=${recovery.isDeloadNeeded}).`,
+    `Analytics Summary: ${completedWorkoutsCount} workouts completed, ${totalVolumeKg} kg total volume, ${currentStreakDays}-day streak, recovery readiness=${readinessScore}/100 (deloadNeeded=${isDeloadNeeded}).`,
     `Recent Workouts: ${recentWorkoutsText}.`,
-    `Current/Next Routine (${targetRoutine?.splitName || 'N/A'}): ${todayExercisesText}.`,
+    `Current/Next Routine (${targetRoutine?.split_name || 'N/A'}): ${todayExercisesText}.`,
     'You have live tools to inspect swap alternatives, actually swap exercises in the routine, add exercises from the catalog, fetch overload recommendations, and update joint injury constraints. Call them whenever the user asks to swap, add, protect a joint, or check exact weight progression.',
     'Keep answers crisp, practical, bulleted when helpful, and under 160 words. Always match the user unit preference (kg or lbs).',
   ].join('\n');
@@ -760,7 +928,8 @@ export async function runCoachChatTurn(params: {
   const execCtx: CoachExecutionContext = {
     userId: params.userId,
     activeSessionId: requestedSessionId,
-    activeProgram,
+    activeProgram: null,
+    activeProgramLoaded: false,
     targetRoutineId: targetRoutine?.id ?? null,
     actionsTaken: [],
     programMutated: false,
@@ -875,21 +1044,21 @@ export async function runCoachChatTurn(params: {
       query: params.userMessage,
       category,
       name: userRow?.name || 'Champ',
-      unit: userRow?.unit || 'kg',
-      goal: userRow?.goal || 'strength',
-      experienceLevel: userRow?.experienceLevel || 'intermediate',
-      daysPerWeek: userRow?.daysPerWeek ?? 4,
-      sessionDurationMinutes: userRow?.sessionDurationMinutes ?? 45,
+      unit: userUnit,
+      goal: userGoal,
+      experienceLevel: userExp,
+      daysPerWeek,
+      sessionDurationMinutes: sessionDuration,
       gymName: gym.name,
       injuries: activeJoints,
-      streakDays: snapshot.currentStreakDays,
-      completedWorkouts: snapshot.completedWorkoutsCount,
-      totalVolumeKg: snapshot.totalVolumeKg,
-      readinessScore: recovery.readinessScore,
+      streakDays: currentStreakDays,
+      completedWorkouts: completedWorkoutsCount,
+      totalVolumeKg,
+      readinessScore,
       bmi: latestBmi?.bmi ?? null,
       bmiCategory: latestBmi?.category ?? null,
-      weightKg: latestBmi?.weightKg ?? userRow?.weightKg ?? null,
-      heightCm: latestBmi?.heightCm ?? userRow?.heightCm ?? null,
+      weightKg: latestBmi?.weight_kg ?? userRow?.weight_kg ?? null,
+      heightCm: latestBmi?.height_cm ?? userRow?.height_cm ?? null,
       todayExercises:
         targetRoutine?.exercises.map((e) => ({
           name: e.name,
@@ -923,8 +1092,8 @@ export async function runCoachChatTurn(params: {
     .returning();
 
   let updatedProgram: ProgramHydrated | null = null;
-  if (execCtx.programMutated && activeProgram) {
-    updatedProgram = await hydrateProgram(activeProgram.id);
+  if (execCtx.programMutated && execCtx.activeProgram) {
+    updatedProgram = await hydrateProgram(execCtx.activeProgram.id);
   }
 
   return {
