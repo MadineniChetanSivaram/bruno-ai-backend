@@ -69,11 +69,23 @@ export async function getUserActiveGymAndConstraints(
   userId: string,
   requestedGymProfileId?: string | null,
 ): Promise<{ gym: GymProfileRow; activeJoints: string[] }> {
-  const gyms = await db
-    .select()
-    .from(gymProfiles)
-    .where(and(eq(gymProfiles.userId, userId), isNull(gymProfiles.deletedAt)))
-    .orderBy(desc(gymProfiles.isDefault), desc(gymProfiles.createdAt));
+  const [gyms, activeConstraints] = await Promise.all([
+    db
+      .select()
+      .from(gymProfiles)
+      .where(and(eq(gymProfiles.userId, userId), isNull(gymProfiles.deletedAt)))
+      .orderBy(desc(gymProfiles.isDefault), desc(gymProfiles.createdAt)),
+    db
+      .select()
+      .from(constraints)
+      .where(
+        and(
+          eq(constraints.userId, userId),
+          eq(constraints.isActive, true),
+          isNull(constraints.deletedAt),
+        ),
+      ),
+  ]);
 
   let gym = requestedGymProfileId
     ? gyms.find((g) => g.id === requestedGymProfileId)
@@ -100,17 +112,6 @@ export async function getUserActiveGymAndConstraints(
       .returning();
     gym = created;
   }
-
-  const activeConstraints = await db
-    .select()
-    .from(constraints)
-    .where(
-      and(
-        eq(constraints.userId, userId),
-        eq(constraints.isActive, true),
-        isNull(constraints.deletedAt),
-      ),
-    );
 
   return {
     gym,

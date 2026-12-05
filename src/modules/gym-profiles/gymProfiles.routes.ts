@@ -67,11 +67,49 @@ export async function gymProfilesRoutes(app: FastifyInstance): Promise<void> {
 
       const data = parsed.data;
 
+      const existingGyms = await db
+        .select()
+        .from(gymProfiles)
+        .where(
+          and(
+            eq(gymProfiles.userId, request.userId!),
+            eq(gymProfiles.environmentType, data.environmentType),
+            isNull(gymProfiles.deletedAt),
+          ),
+        );
+
+      const normalizedName = data.name.trim().toLowerCase();
+      const duplicate = existingGyms.find(
+        (g) => g.name.trim().toLowerCase() === normalizedName,
+      );
+
       if (data.isDefault) {
         await db
           .update(gymProfiles)
           .set({ isDefault: false, updatedAt: new Date() })
           .where(and(eq(gymProfiles.userId, request.userId!), isNull(gymProfiles.deletedAt)));
+      }
+
+      if (duplicate) {
+        const [updated] = await db
+          .update(gymProfiles)
+          .set({
+            maxDumbbellWeightKg: data.maxDumbbellWeightKg ?? duplicate.maxDumbbellWeightKg,
+            hasBarbell: data.hasBarbell,
+            hasSquatRack: data.hasSquatRack,
+            hasBench: data.hasBench,
+            hasCableStack: data.hasCableStack,
+            hasSmithMachine: data.hasSmithMachine,
+            hasPullupBar: data.hasPullupBar,
+            hasAdjustableBench: data.hasAdjustableBench,
+            hasDumbbells: data.hasDumbbells,
+            isDefault: data.isDefault ? true : duplicate.isDefault,
+            updatedAt: new Date(),
+          })
+          .where(eq(gymProfiles.id, duplicate.id))
+          .returning();
+
+        return reply.status(200).send(ok(updated));
       }
 
       const [created] = await db

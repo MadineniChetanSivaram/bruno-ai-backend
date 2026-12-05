@@ -32,7 +32,7 @@ import {
 export type CoachCategory = 'swap' | 'overload' | 'form' | 'recovery' | 'general';
 
 export const COACH_MODEL = 'gemini-3.5-flash-lite';
-const COACH_GENERATION_CONFIG = { thinking_level: 'low' as const };
+const COACH_GENERATION_CONFIG = { thinking_level: 'minimal' as const };
 const COACH_CALL_TIMEOUT_MS = 20_000;
 
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
@@ -900,25 +900,26 @@ export async function runCoachChatTurn(params: {
     });
   }
 
-  const [savedUserMsg] = await db
+  const now = new Date();
+  const [savedUserMsg, savedBrunoMsg] = await db
     .insert(coachMessages)
-    .values({
-      userId: params.userId,
-      sender: 'user',
-      message: params.userMessage,
-      category: 'general',
-    })
-    .returning();
-
-  const [savedBrunoMsg] = await db
-    .insert(coachMessages)
-    .values({
-      userId: params.userId,
-      sender: 'bruno',
-      message: aiReply,
-      category,
-      interactionId: finalInteractionId,
-    })
+    .values([
+      {
+        userId: params.userId,
+        sender: 'user',
+        message: params.userMessage,
+        category: 'general',
+        createdAt: now,
+      },
+      {
+        userId: params.userId,
+        sender: 'bruno',
+        message: aiReply,
+        category,
+        interactionId: finalInteractionId,
+        createdAt: new Date(now.getTime() + 1),
+      },
+    ])
     .returning();
 
   let updatedProgram: ProgramHydrated | null = null;
