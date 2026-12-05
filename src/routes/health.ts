@@ -79,7 +79,7 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
           new Promise<never>((_, reject) =>
             setTimeout(
               () => reject(new Error('Database query timed out')),
-              2000,
+              8000,
             ),
           ),
         ]);
@@ -139,7 +139,7 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
           new Promise<never>((_, reject) =>
             setTimeout(
               () => reject(new Error('Database query timed out')),
-              2000,
+              8000,
             ),
           ),
         ]);
