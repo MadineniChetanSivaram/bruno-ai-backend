@@ -283,7 +283,10 @@ export async function generateProgramForUser(params: {
     })
     .where(eq(users.id, params.userId));
 
-  // Build routines & routine exercises across all weeks
+  // Build routines & routine exercises across all weeks, then batch-insert in 2 queries
+  const routineRowsToInsert: Array<typeof routines.$inferInsert> = [];
+  const rxRowsToInsert: Array<typeof routineExercises.$inferInsert> = [];
+
   for (let week = 1; week <= totalWeeks; week++) {
     const isDeload = totalWeeks >= 6 && week === totalWeeks;
     const categoryUsedMap = new Map<string, Set<string>>();
@@ -296,25 +299,24 @@ export async function generateProgramForUser(params: {
       const usedInCategory = categoryUsedMap.get(template.splitCategory)!;
       const usedInSession = new Set<string>();
 
-      const [createdRoutine] = await db
-        .insert(routines)
-        .values({
-          programId: createdProgram.id,
-          userId: params.userId,
-          weekNumber: week,
-          dayNumber: dayIdx + 1,
-          routineKey: template.routineKey,
-          splitName: template.name,
-          splitCategory: template.splitCategory,
-          estimatedDurationMin: sessionDuration,
-          isCompleted: false,
-        })
-        .returning();
+      const routineId = crypto.randomUUID();
+      routineRowsToInsert.push({
+        id: routineId,
+        programId: createdProgram.id,
+        userId: params.userId,
+        weekNumber: week,
+        dayNumber: dayIdx + 1,
+        routineKey: template.routineKey,
+        splitName: template.name,
+        splitCategory: template.splitCategory,
+        estimatedDurationMin: sessionDuration,
+        isCompleted: false,
+      });
 
-      const rxValues: Array<typeof routineExercises.$inferInsert> = [];
+      let sortOrder = 0;
 
       for (const muscle of template.muscles) {
-        if (rxValues.length >= exerciseLimit) break;
+        if (sortOrder >= exerciseLimit) break;
 
         let candidates = poolToPick
           .filter(
@@ -381,11 +383,11 @@ export async function generateProgramForUser(params: {
             'Recomp focus: Heavy compound foundation paired with high-lactate hypertrophy finisher.';
         }
 
-        rxValues.push({
-          routineId: createdRoutine.id,
+        rxRowsToInsert.push({
+          routineId,
           exerciseId: exDef.id,
           userId: params.userId,
-          sortOrder: rxValues.length,
+          sortOrder: sortOrder++,
           targetSets,
           targetReps,
           targetWeightKg: weight,
@@ -394,11 +396,14 @@ export async function generateProgramForUser(params: {
           isCompleted: false,
         });
       }
-
-      if (rxValues.length > 0) {
-        await db.insert(routineExercises).values(rxValues);
-      }
     }
+  }
+
+  if (routineRowsToInsert.length > 0) {
+    await db.insert(routines).values(routineRowsToInsert);
+  }
+  if (rxRowsToInsert.length > 0) {
+    await db.insert(routineExercises).values(rxRowsToInsert);
   }
 
   return hydrateProgram(createdProgram.id);
