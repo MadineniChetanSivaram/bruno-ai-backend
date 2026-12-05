@@ -2,8 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { classifyQuery, COACH_MODEL } from '../src/modules/coach/coach.service.js';
 
 describe('coach service', () => {
-  it('uses current Gemini 3.8 Flash model', () => {
-    expect(COACH_MODEL).toBe('gemini-3.8-flash');
+  it('uses fast current Gemini 3.5 Flash-Lite model', () => {
+    expect(COACH_MODEL).toBe('gemini-3.5-flash-lite');
   });
 
   it('classifies coaching queries accurately', () => {

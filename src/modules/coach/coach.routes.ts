@@ -83,7 +83,7 @@ export async function coachRoutes(app: FastifyInstance): Promise<void> {
     {
       schema: {
         tags: ['AI Coach'],
-        summary: 'Chat with Coach Bruno AI (Gemini 3.8 Flash + live workout tools)',
+        summary: 'Chat with Coach Bruno AI (Gemini Flash + live workout tools)',
         security: [{ bearerAuth: [] }],
       },
     },

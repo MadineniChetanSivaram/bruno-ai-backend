@@ -1,8 +1,11 @@
+import dns from 'node:dns';
 import { buildApp } from './app.js';
 import { env } from './config/env.js';
 import { ensureSchemaReady } from './db/bootstrap.js';
 import { pool } from './db/connection.js';
 import { ensureExercisesSeeded } from './db/seedExercises.js';
+
+dns.setDefaultResultOrder('ipv4first');
 
 let shuttingDown = false;
 

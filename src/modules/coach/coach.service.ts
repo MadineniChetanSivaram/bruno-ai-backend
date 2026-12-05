@@ -31,7 +31,23 @@ import {
 
 export type CoachCategory = 'swap' | 'overload' | 'form' | 'recovery' | 'general';
 
-export const COACH_MODEL = 'gemini-3.8-flash';
+export const COACH_MODEL = 'gemini-3.5-flash-lite';
+const COACH_GENERATION_CONFIG = { thinking_level: 'low' as const };
+const COACH_CALL_TIMEOUT_MS = 20_000;
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 export function classifyQuery(q: string): CoachCategory {
   const lower = q.toLowerCase();
@@ -769,28 +785,38 @@ export async function runCoachChatTurn(params: {
 
       let interaction: GoogleGenAIInteraction;
       try {
-        interaction = await ai.interactions.create({
-          model: COACH_MODEL,
-          system_instruction: systemInstruction,
-          tools: COACH_TOOLS,
-          ...(prevInteractionId
-            ? {
-                previous_interaction_id: prevInteractionId,
-                input: params.userMessage,
-              }
-            : {
-                input: buildFallbackTranscriptPrompt(),
-              }),
-        });
+        interaction = await withTimeout(
+          ai.interactions.create({
+            model: COACH_MODEL,
+            system_instruction: systemInstruction,
+            generation_config: COACH_GENERATION_CONFIG,
+            tools: COACH_TOOLS,
+            ...(prevInteractionId
+              ? {
+                  previous_interaction_id: prevInteractionId,
+                  input: params.userMessage,
+                }
+              : {
+                  input: buildFallbackTranscriptPrompt(),
+                }),
+          }),
+          COACH_CALL_TIMEOUT_MS,
+          'Gemini interaction create',
+        );
       } catch (err) {
         // Retry cleanly without previous_interaction_id if interaction expired or store window lapsed
         if (prevInteractionId) {
-          interaction = await ai.interactions.create({
-            model: COACH_MODEL,
-            system_instruction: systemInstruction,
-            tools: COACH_TOOLS,
-            input: buildFallbackTranscriptPrompt(),
-          });
+          interaction = await withTimeout(
+            ai.interactions.create({
+              model: COACH_MODEL,
+              system_instruction: systemInstruction,
+              generation_config: COACH_GENERATION_CONFIG,
+              tools: COACH_TOOLS,
+              input: buildFallbackTranscriptPrompt(),
+            }),
+            COACH_CALL_TIMEOUT_MS,
+            'Gemini interaction retry',
+          );
         } else {
           throw err;
         }
@@ -819,13 +845,18 @@ export async function runCoachChatTurn(params: {
           });
         }
 
-        interaction = await ai.interactions.create({
-          model: COACH_MODEL,
-          system_instruction: systemInstruction,
-          tools: COACH_TOOLS,
-          previous_interaction_id: interaction.id,
-          input: toolResults,
-        });
+        interaction = await withTimeout(
+          ai.interactions.create({
+            model: COACH_MODEL,
+            system_instruction: systemInstruction,
+            generation_config: COACH_GENERATION_CONFIG,
+            tools: COACH_TOOLS,
+            previous_interaction_id: interaction.id,
+            input: toolResults,
+          }),
+          COACH_CALL_TIMEOUT_MS,
+          'Gemini tool follow-up',
+        );
       }
 
       const textOut = interaction.output_text?.trim();
