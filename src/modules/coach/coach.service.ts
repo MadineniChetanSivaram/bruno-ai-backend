@@ -922,7 +922,7 @@ export async function runCoachChatTurn(params: {
     `Recent Workouts: ${recentWorkoutsText}.`,
     `Current/Next Routine (${targetRoutine?.split_name || 'N/A'}): ${todayExercisesText}.`,
     'You have live tools to inspect swap alternatives, actually swap exercises in the routine, add exercises from the catalog, fetch overload recommendations, and update joint injury constraints. Call them whenever the user asks to swap, add, protect a joint, or check exact weight progression.',
-    'Keep answers crisp, practical, bulleted when helpful, and under 160 words. Always match the user unit preference (kg or lbs).',
+    'Keep answers crisp, practical, and under 160 words. Always match the user unit preference (kg or lbs). Use clean "• " bullets instead of "*" or "-", and never output raw Markdown asterisks (** or *), backticks, or # headings.',
   ].join('\n');
 
   const execCtx: CoachExecutionContext = {
@@ -1030,7 +1030,12 @@ export async function runCoachChatTurn(params: {
 
       const textOut = interaction.output_text?.trim();
       if (textOut) {
-        aiReply = textOut;
+        aiReply = textOut
+          .replace(/^([ \t]*)[*-]\s+/gm, '$1• ')
+          .replace(/^\s*#{1,6}\s+/gm, '')
+          .replace(/\*\*([^*]+)\*\*/g, '$1')
+          .replace(/\*([^*]+)\*/g, '$1')
+          .replace(/`/g, '');
         finalInteractionId = interaction.id;
         aiPowered = true;
       }
