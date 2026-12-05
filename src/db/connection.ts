@@ -15,11 +15,16 @@ const isLocalhost =
 
 const pool = new Pool({
   connectionString,
-  min: 2,
+  min: 0,
   max: 10,
-  idleTimeoutMillis: 30_000,
+  idleTimeoutMillis: 20_000,
+  keepAlive: true,
   ...(isLocalhost ? {} : { ssl: { rejectUnauthorized: false } }),
   ...(schema ? { options: `-c search_path=${schema}` } : {}),
+});
+
+pool.on('error', (err) => {
+  console.warn('[DB Pool] Idle PostgreSQL client error:', err.message);
 });
 
 const db = drizzle(pool);
