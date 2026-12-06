@@ -228,6 +228,7 @@ export async function ensureSchemaReady(): Promise<void> {
     CREATE TABLE IF NOT EXISTS coach_messages (
       id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
       user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      session_id text,
       sender text NOT NULL,
       message text NOT NULL,
       category text NOT NULL DEFAULT 'general',
@@ -236,7 +237,9 @@ export async function ensureSchemaReady(): Promise<void> {
     );
 
     ALTER TABLE coach_messages ADD COLUMN IF NOT EXISTS interaction_id text;
+    ALTER TABLE coach_messages ADD COLUMN IF NOT EXISTS session_id text;
 
     CREATE INDEX IF NOT EXISTS coach_messages_user_id_idx ON coach_messages(user_id);
+    CREATE INDEX IF NOT EXISTS coach_messages_session_id_idx ON coach_messages(user_id, session_id);
   `);
 }

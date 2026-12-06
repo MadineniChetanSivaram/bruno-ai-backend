@@ -1,8 +1,8 @@
-import { and, asc, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq, isNull, or, sql } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { env } from '../../config/env.js';
-import { db } from '../../db/connection.js';
+import { db, pool } from '../../db/connection.js';
 import { coachMessages, users, workoutSessions } from '../../db/schema.js';
 import { authGuard } from '../../middleware/authGuard.js';
 import { fail, ok } from '../../utils/response.js';
@@ -13,7 +13,16 @@ import { COACH_MODEL, runCoachChatTurn } from './coach.service.js';
 
 const chatSchema = z.object({
   message: z.string().trim().min(1).max(2000),
+  sessionId: z.string().trim().min(1).max(128).optional(),
   context: z.record(z.string(), z.unknown()).optional(),
+});
+
+const historyQuerySchema = z.object({
+  sessionId: z.string().trim().min(1).max(128).optional(),
+});
+
+const sessionParamSchema = z.object({
+  sessionId: z.string().trim().min(1).max(128),
 });
 
 export async function coachRoutes(app: FastifyInstance): Promise<void> {
@@ -40,23 +49,139 @@ export async function coachRoutes(app: FastifyInstance): Promise<void> {
   );
 
   app.get(
-    '/coach/history',
+    '/coach/sessions',
     {
       schema: {
         tags: ['AI Coach'],
-        summary: 'Get persisted Bruno AI coach conversation history',
+        summary: 'List saved Bruno AI coach chat sessions for history drawer',
         security: [{ bearerAuth: [] }],
       },
     },
     async (request, reply) => {
+      const result = await pool.query<{
+        session_id: string;
+        title: string;
+        preview: string;
+        message_count: number;
+        started_at: string;
+        last_message_at: string;
+      }>(
+        `SELECT
+          COALESCE(session_id, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')) AS session_id,
+          COALESCE(
+            (ARRAY_AGG(message ORDER BY created_at ASC) FILTER (WHERE sender = 'user'))[1],
+            'Coach Bruno Session'
+          ) AS title,
+          (ARRAY_AGG(message ORDER BY created_at DESC))[1] AS preview,
+          COUNT(*)::int AS message_count,
+          MIN(created_at) AS started_at,
+          MAX(created_at) AS last_message_at
+        FROM coach_messages
+        WHERE user_id = $1
+        GROUP BY COALESCE(session_id, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD'))
+        ORDER BY MAX(created_at) DESC
+        LIMIT 30`,
+        [request.userId!],
+      );
+
+      const sessions = result.rows.map((r) => ({
+        sessionId: r.session_id,
+        title: r.title.length > 64 ? `${r.title.slice(0, 61)}...` : r.title,
+        preview: r.preview.length > 96 ? `${r.preview.slice(0, 93)}...` : r.preview,
+        messageCount: r.message_count,
+        startedAt: r.started_at,
+        lastMessageAt: r.last_message_at,
+      }));
+
+      return reply.status(200).send(ok(sessions));
+    },
+  );
+
+  app.get(
+    '/coach/history',
+    {
+      schema: {
+        tags: ['AI Coach'],
+        summary: 'Get persisted Bruno AI coach conversation history (optionally filtered by sessionId)',
+        security: [{ bearerAuth: [] }],
+      },
+    },
+    async (request, reply) => {
+      const parsed = historyQuerySchema.safeParse(request.query);
+      const sessionId = parsed.success ? parsed.data.sessionId : undefined;
+
+      const isLegacyDateKey = sessionId ? /^\d{4}-\d{2}-\d{2}$/.test(sessionId) : false;
+
+      const whereClause = !sessionId
+        ? eq(coachMessages.userId, request.userId!)
+        : isLegacyDateKey
+          ? and(
+              eq(coachMessages.userId, request.userId!),
+              or(
+                eq(coachMessages.sessionId, sessionId),
+                and(
+                  isNull(coachMessages.sessionId),
+                  sql`to_char(${coachMessages.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD') = ${sessionId}`,
+                ),
+              ),
+            )
+          : and(
+              eq(coachMessages.userId, request.userId!),
+              eq(coachMessages.sessionId, sessionId),
+            );
+
       const history = await db
         .select()
         .from(coachMessages)
-        .where(eq(coachMessages.userId, request.userId!))
+        .where(whereClause)
         .orderBy(asc(coachMessages.createdAt))
         .limit(100);
 
       return reply.status(200).send(ok(history));
+    },
+  );
+
+  app.delete(
+    '/coach/sessions/:sessionId',
+    {
+      schema: {
+        tags: ['AI Coach'],
+        summary: 'Delete a single saved coach chat session',
+        security: [{ bearerAuth: [] }],
+      },
+    },
+    async (request, reply) => {
+      const parsed = sessionParamSchema.safeParse(request.params);
+      if (!parsed.success) {
+        return reply
+          .status(400)
+          .send(fail('VALIDATION_ERROR', 'Invalid sessionId', parsed.error.issues));
+      }
+
+      const { sessionId } = parsed.data;
+      const isLegacyDateKey = /^\d{4}-\d{2}-\d{2}$/.test(sessionId);
+
+      await db
+        .delete(coachMessages)
+        .where(
+          isLegacyDateKey
+            ? and(
+                eq(coachMessages.userId, request.userId!),
+                or(
+                  eq(coachMessages.sessionId, sessionId),
+                  and(
+                    isNull(coachMessages.sessionId),
+                    sql`to_char(${coachMessages.createdAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD') = ${sessionId}`,
+                  ),
+                ),
+              )
+            : and(
+                eq(coachMessages.userId, request.userId!),
+                eq(coachMessages.sessionId, sessionId),
+              ),
+        );
+
+      return reply.status(200).send(ok({ deleted: true }));
     },
   );
 
@@ -98,6 +223,7 @@ export async function coachRoutes(app: FastifyInstance): Promise<void> {
       const result = await runCoachChatTurn({
         userId: request.userId!,
         userMessage: parsed.data.message,
+        sessionId: parsed.data.sessionId,
         context: parsed.data.context,
       });
 

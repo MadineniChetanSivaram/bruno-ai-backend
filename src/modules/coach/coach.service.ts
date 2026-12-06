@@ -680,6 +680,7 @@ function buildFallbackReply(params: {
 export async function runCoachChatTurn(params: {
   userId: string;
   userMessage: string;
+  sessionId?: string;
   context?: Record<string, unknown>;
 }) {
   const category = classifyQuery(params.userMessage);
@@ -687,6 +688,13 @@ export async function runCoachChatTurn(params: {
     typeof params.context?.activeSessionId === 'string'
       ? params.context.activeSessionId
       : null;
+  const chatSessionId =
+    typeof params.sessionId === 'string' && params.sessionId.trim().length > 0
+      ? params.sessionId.trim()
+      : typeof params.context?.chatSessionId === 'string' &&
+          params.context.chatSessionId.trim().length > 0
+        ? params.context.chatSessionId.trim()
+        : null;
 
   const coachContextRes = await pool.query<{
     user_row: {
@@ -775,6 +783,10 @@ export async function runCoachChatTurn(params: {
         SELECT sender, message, interaction_id
         FROM coach_messages
         WHERE user_id = $1
+          AND (
+            ($3::text IS NOT NULL AND session_id = $3::text)
+            OR ($3::text IS NULL AND session_id IS NULL)
+          )
         ORDER BY created_at DESC
         LIMIT 12
       ),
@@ -822,7 +834,7 @@ export async function runCoachChatTurn(params: {
       (SELECT COALESCE(json_agg(ws), '[]'::json) FROM ws) AS completed_sessions,
       (SELECT COALESCE(json_agg(cm), '[]'::json) FROM cm) AS recent_history,
       (SELECT CASE WHEN tr.id IS NULL THEN NULL ELSE json_build_object('id', tr.id, 'split_name', tr.split_name, 'exercises', trex.items) END FROM tr, trex) AS target_routine`,
-    [params.userId, requestedSessionId],
+    [params.userId, requestedSessionId, chatSessionId],
   );
 
   const row = coachContextRes.rows[0];
@@ -1083,6 +1095,7 @@ export async function runCoachChatTurn(params: {
     .values([
       {
         userId: params.userId,
+        sessionId: chatSessionId,
         sender: 'user',
         message: params.userMessage,
         category: 'general',
@@ -1090,6 +1103,7 @@ export async function runCoachChatTurn(params: {
       },
       {
         userId: params.userId,
+        sessionId: chatSessionId,
         sender: 'bruno',
         message: aiReply,
         category,
