@@ -31,7 +31,10 @@ import {
 export type CoachCategory = 'swap' | 'overload' | 'form' | 'recovery' | 'general';
 
 export const COACH_MODEL = 'gemini-3.5-flash-lite';
-const COACH_GENERATION_CONFIG = { thinking_level: 'minimal' as const };
+const COACH_GENERATION_CONFIG = {
+  thinking_level: 'minimal' as const,
+  max_output_tokens: 220,
+};
 const COACH_CALL_TIMEOUT_MS = 20_000;
 
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
@@ -922,7 +925,7 @@ export async function runCoachChatTurn(params: {
     `Recent Workouts: ${recentWorkoutsText}.`,
     `Current/Next Routine (${targetRoutine?.split_name || 'N/A'}): ${todayExercisesText}.`,
     'You have live tools to inspect swap alternatives, actually swap exercises in the routine, add exercises from the catalog, fetch overload recommendations, and update joint injury constraints. Call them whenever the user asks to swap, add, protect a joint, or check exact weight progression.',
-    'Keep answers crisp, practical, and under 160 words. Always match the user unit preference (kg or lbs). Use clean "• " bullets instead of "*" or "-", and never output raw Markdown asterisks (** or *), backticks, or # headings.',
+    'Match reply length to the message. For greetings or short check-ins (e.g. hi, good morning, thanks), reply naturally in 1-2 short sentences (under 20 words) without dumping stats or today’s routine unless asked. For quick questions, keep it under 55 words (no hype intro or outro). Even for lists or suggestions, stay under 90 words. Always match the user unit preference (kg or lbs). Use clean "• " bullets instead of "*" or "-", and never output raw Markdown asterisks (** or *), backticks, or # headings.',
   ].join('\n');
 
   const execCtx: CoachExecutionContext = {
