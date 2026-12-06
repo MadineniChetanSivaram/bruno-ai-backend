@@ -254,10 +254,13 @@ export async function ensureSchemaReady(): Promise<void> {
       fats_target_g integer NOT NULL,
       water_liters double precision NOT NULL DEFAULT 3.0,
       meals_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+      weekly_plans_json jsonb NOT NULL DEFAULT '{}'::jsonb,
       coaching_tip text NOT NULL DEFAULT '',
       ai_powered boolean NOT NULL DEFAULT false,
       updated_at timestamptz NOT NULL DEFAULT now()
     );
+
+    ALTER TABLE diet_plans ADD COLUMN IF NOT EXISTS weekly_plans_json jsonb NOT NULL DEFAULT '{}'::jsonb;
 
     CREATE UNIQUE INDEX IF NOT EXISTS diet_plans_user_id_unique ON diet_plans(user_id);
   `);

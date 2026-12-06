@@ -344,6 +344,25 @@ export interface DietMealItem {
   fatsG: number;
 }
 
+export interface DietDayPlan {
+  dayIndex: number;
+  dayName: string;
+  dietType: 'non_veg' | 'eggetarian' | 'veg' | 'vegan';
+  mealsPerDay: number;
+  allergies: string;
+  calories: number;
+  proteinG: number;
+  carbsG: number;
+  fatsG: number;
+  waterLiters: number;
+  workoutFocus?: string;
+  meals: DietMealItem[];
+  coachingTip: string;
+  aiPowered: boolean;
+  isCustomized?: boolean;
+  updatedAt: string;
+}
+
 export const dietPlans = pgTable(
   'diet_plans',
   {
@@ -362,6 +381,10 @@ export const dietPlans = pgTable(
     fatsTargetG: integer('fats_target_g').notNull(),
     waterLiters: doublePrecision('water_liters').notNull().default(3.0),
     mealsJson: jsonb('meals_json').$type<DietMealItem[]>().notNull(),
+    weeklyPlansJson: jsonb('weekly_plans_json')
+      .$type<Record<string, DietDayPlan>>()
+      .notNull()
+      .default({}),
     coachingTip: text('coaching_tip').notNull().default(''),
     aiPowered: boolean('ai_powered').notNull().default(false),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().default(sql`now()`),
