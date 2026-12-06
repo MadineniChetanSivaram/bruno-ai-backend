@@ -241,5 +241,24 @@ export async function ensureSchemaReady(): Promise<void> {
 
     CREATE INDEX IF NOT EXISTS coach_messages_user_id_idx ON coach_messages(user_id);
     CREATE INDEX IF NOT EXISTS coach_messages_session_id_idx ON coach_messages(user_id, session_id);
+
+    CREATE TABLE IF NOT EXISTS diet_plans (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      diet_type text NOT NULL DEFAULT 'non_veg',
+      meals_per_day integer NOT NULL DEFAULT 4,
+      allergies text NOT NULL DEFAULT '',
+      daily_calories integer NOT NULL,
+      protein_target_g integer NOT NULL,
+      carbs_target_g integer NOT NULL,
+      fats_target_g integer NOT NULL,
+      water_liters double precision NOT NULL DEFAULT 3.0,
+      meals_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+      coaching_tip text NOT NULL DEFAULT '',
+      ai_powered boolean NOT NULL DEFAULT false,
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS diet_plans_user_id_unique ON diet_plans(user_id);
   `);
 }

@@ -333,6 +333,42 @@ export const bmiLogs = pgTable(
   (table) => [index('bmi_logs_user_id_idx').on(table.userId)],
 );
 
+export interface DietMealItem {
+  slot: string;
+  title: string;
+  timing: string;
+  foods: string[];
+  calories: number;
+  proteinG: number;
+  carbsG: number;
+  fatsG: number;
+}
+
+export const dietPlans = pgTable(
+  'diet_plans',
+  {
+    id: uuid('id').primaryKey().default(sql`gen_random_uuid()`),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    dietType: text('diet_type', { enum: ['non_veg', 'eggetarian', 'veg', 'vegan'] })
+      .notNull()
+      .default('non_veg'),
+    mealsPerDay: integer('meals_per_day').notNull().default(4),
+    allergies: text('allergies').notNull().default(''),
+    dailyCalories: integer('daily_calories').notNull(),
+    proteinTargetG: integer('protein_target_g').notNull(),
+    carbsTargetG: integer('carbs_target_g').notNull(),
+    fatsTargetG: integer('fats_target_g').notNull(),
+    waterLiters: doublePrecision('water_liters').notNull().default(3.0),
+    mealsJson: jsonb('meals_json').$type<DietMealItem[]>().notNull(),
+    coachingTip: text('coaching_tip').notNull().default(''),
+    aiPowered: boolean('ai_powered').notNull().default(false),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().default(sql`now()`),
+  },
+  (table) => [uniqueIndex('diet_plans_user_id_unique').on(table.userId)],
+);
+
 export const coachMessages = pgTable(
   'coach_messages',
   {

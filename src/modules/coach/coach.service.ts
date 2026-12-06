@@ -724,6 +724,13 @@ export async function runCoachChatTurn(params: {
       weight_kg: number;
       height_cm: number;
     } | null;
+    diet_plan: {
+      diet_type: string;
+      daily_calories: number;
+      protein_target_g: number;
+      carbs_target_g: number;
+      fats_target_g: number;
+    } | null;
     completed_sessions: Array<{
       split_name: string;
       total_volume_kg: number | null;
@@ -771,6 +778,12 @@ export async function runCoachChatTurn(params: {
         FROM bmi_logs
         WHERE user_id = $1
         ORDER BY logged_at DESC
+        LIMIT 1
+      ),
+      dp AS (
+        SELECT diet_type, daily_calories, protein_target_g, carbs_target_g, fats_target_g
+        FROM diet_plans
+        WHERE user_id = $1
         LIMIT 1
       ),
       ws AS (
@@ -831,6 +844,7 @@ export async function runCoachChatTurn(params: {
       (SELECT row_to_json(g) FROM g) AS gym_row,
       (SELECT joints FROM c) AS active_joints,
       (SELECT row_to_json(b) FROM b) AS latest_bmi,
+      (SELECT row_to_json(dp) FROM dp) AS diet_plan,
       (SELECT COALESCE(json_agg(ws), '[]'::json) FROM ws) AS completed_sessions,
       (SELECT COALESCE(json_agg(cm), '[]'::json) FROM cm) AS recent_history,
       (SELECT CASE WHEN tr.id IS NULL THEN NULL ELSE json_build_object('id', tr.id, 'split_name', tr.split_name, 'exercises', trex.items) END FROM tr, trex) AS target_routine`,
@@ -898,6 +912,7 @@ export async function runCoachChatTurn(params: {
 
   const targetRoutine = row?.target_routine || null;
   const latestBmi = row?.latest_bmi || null;
+  const dietPlan = row?.diet_plan || null;
 
   const todayExercisesText = targetRoutine
     ? targetRoutine.exercises
@@ -931,6 +946,9 @@ export async function runCoachChatTurn(params: {
     latestBmi
       ? `Latest Body Metrics: BMI=${latestBmi.bmi} (${latestBmi.category}), Weight=${latestBmi.weight_kg}kg, Height=${latestBmi.height_cm}cm.`
       : 'Body Metrics: Not logged yet.',
+    dietPlan
+      ? `Diet Plan: type=${dietPlan.diet_type}, targets=${dietPlan.daily_calories}kcal, ${dietPlan.protein_target_g}g protein, ${dietPlan.carbs_target_g}g carbs, ${dietPlan.fats_target_g}g fats.`
+      : 'Diet Plan: Not customized yet.',
     `Active Gym: ${gym.name} (${gym.environmentType}), maxDumbbell=${gym.maxDumbbellWeightKg ?? 25}kg, barbell=${gym.hasBarbell}, squatRack=${gym.hasSquatRack}, cables=${gym.hasCableStack}, smith=${gym.hasSmithMachine}, pullupBar=${gym.hasPullupBar}.`,
     `Active Joint Constraints (MUST RESPECT): ${activeJoints.length > 0 ? activeJoints.join(', ') : 'None'}.`,
     `Analytics Summary: ${completedWorkoutsCount} workouts completed, ${totalVolumeKg} kg total volume, ${currentStreakDays}-day streak, recovery readiness=${readinessScore}/100 (deloadNeeded=${isDeloadNeeded}).`,
