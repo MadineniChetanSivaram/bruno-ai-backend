@@ -198,9 +198,11 @@ export async function revokeSession(refreshTokenString: string): Promise<void> {
 }
 
 export async function revokeAllSessionsForUser(userId: string): Promise<void> {
+  const now = new Date();
+  const expiredAt = new Date(now.getTime() - 1000);
   await db
     .update(userSessions)
-    .set({ revokedAt: new Date() })
+    .set({ revokedAt: now, expiresAt: expiredAt })
     .where(
       and(
         eq(userSessions.userId, userId),

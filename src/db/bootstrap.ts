@@ -291,5 +291,20 @@ export async function ensureSchemaReady(): Promise<void> {
     );
 
     CREATE UNIQUE INDEX IF NOT EXISTS notification_settings_user_id_unique ON notification_settings(user_id);
+
+    CREATE TABLE IF NOT EXISTS password_reset_otps (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      email text NOT NULL,
+      otp_hash text NOT NULL,
+      expires_at timestamptz NOT NULL,
+      attempts integer NOT NULL DEFAULT 0,
+      verified_at timestamptz,
+      used_at timestamptz,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+
+    CREATE INDEX IF NOT EXISTS password_reset_otps_user_id_idx ON password_reset_otps(user_id);
+    CREATE INDEX IF NOT EXISTS password_reset_otps_email_created_idx ON password_reset_otps(email, created_at);
   `);
 }

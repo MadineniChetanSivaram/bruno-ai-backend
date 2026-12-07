@@ -1,7 +1,9 @@
 import { and, eq, isNull, ne, sql } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { revokeAllSessionsForUser } from '../auth/sessionService.js';
+import { createSession, revokeAllSessionsForUser } from '../auth/sessionService.js';
+import { signAccessToken } from '../auth/jwt.js';
+import { hashPassword, verifyPassword } from '../auth/password.js';
 import { authGuard } from '../middleware/authGuard.js';
 import { db } from '../db/connection.js';
 import { users } from '../db/schema.js';
@@ -12,10 +14,15 @@ const idParamSchema = z.object({
   id: z.string().uuid(),
 });
 
+const changePasswordSchema = z.object({
+  currentPassword: z.string().min(1, 'Current password is required'),
+  newPassword: z.string().min(8, 'New password must be at least 8 characters long'),
+});
+
 const updateUserSchema = z
   .object({
     name: z.string().nullable().optional(),
-    email: z.string().email().optional(),
+    email: z.string().trim().toLowerCase().email().optional(),
     goal: z.enum(['strength', 'muscle', 'fitness', 'recomp']).optional(),
     experienceLevel: z.enum(['beginner', 'intermediate', 'advanced']).optional(),
     unit: z.enum(['kg', 'lbs']).optional(),
@@ -257,6 +264,54 @@ export async function usersRoutes(app: FastifyInstance): Promise<void> {
 
       await revokeAllSessionsForUser(id);
       return reply.status(200).send(ok({ success: true }));
+    },
+  );
+
+  app.post(
+    '/users/me/change-password',
+    {
+      schema: {
+        tags: ['Users'],
+        summary: 'Change password for authenticated user',
+        security: [{ bearerAuth: [] }],
+      },
+    },
+    async (request, reply) => {
+      const parsedBody = changePasswordSchema.safeParse(request.body);
+      if (!parsedBody.success) {
+        return reply
+          .status(400)
+          .send(fail('VALIDATION_ERROR', 'Invalid request body', parsedBody.error.issues));
+      }
+
+      const userId = request.userId!;
+      const [user] = await db
+        .select({ id: users.id, passwordHash: users.passwordHash })
+        .from(users)
+        .where(and(eq(users.id, userId), isNull(users.deletedAt)))
+        .limit(1);
+
+      if (!user) {
+        return reply.status(404).send(fail('RESOURCE_NOT_FOUND', 'User not found', []));
+      }
+
+      const matches = await verifyPassword(user.passwordHash, parsedBody.data.currentPassword);
+      if (!matches) {
+        return reply
+          .status(401)
+          .send(fail('UNAUTHORIZED', 'Current password is incorrect', []));
+      }
+
+      const passwordHash = await hashPassword(parsedBody.data.newPassword);
+      await db
+        .update(users)
+        .set({ passwordHash, updatedAt: new Date() })
+        .where(and(eq(users.id, userId), isNull(users.deletedAt)));
+
+      await revokeAllSessionsForUser(userId);
+      const token = signAccessToken(userId);
+      const { refreshToken } = await createSession(userId);
+      return reply.status(200).send(ok({ changed: true, token, refreshToken }));
     },
   );
 }

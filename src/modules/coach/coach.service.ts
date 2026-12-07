@@ -730,19 +730,6 @@ export async function runCoachChatTurn(params: {
       protein_target_g: number;
       carbs_target_g: number;
       fats_target_g: number;
-      weekly_plans_json: Record<
-        string,
-        {
-          dayName?: string;
-          dietType?: string;
-          calories?: number;
-          proteinG?: number;
-          carbsG?: number;
-          fatsG?: number;
-          isCustomized?: boolean;
-          meals?: Array<{ slot?: string; title?: string }>;
-        }
-      > | null;
     } | null;
     completed_sessions: Array<{
       split_name: string;
@@ -794,7 +781,7 @@ export async function runCoachChatTurn(params: {
         LIMIT 1
       ),
       dp AS (
-        SELECT diet_type, daily_calories, protein_target_g, carbs_target_g, fats_target_g, weekly_plans_json
+        SELECT diet_type, daily_calories, protein_target_g, carbs_target_g, fats_target_g
         FROM diet_plans
         WHERE user_id = $1
         LIMIT 1
@@ -953,21 +940,15 @@ export async function runCoachChatTurn(params: {
   const daysPerWeek = userRow?.days_per_week ?? 4;
   const sessionDuration = userRow?.session_duration_minutes ?? 45;
 
-  const todayDayIdx = String((new Date().getDay() + 6) % 7);
-  const todayDiet = dietPlan?.weekly_plans_json?.[todayDayIdx];
-  const dietSummaryLine = dietPlan
-    ? todayDiet
-      ? `Today's Diet Plan (${todayDiet.dayName || 'Today'}, ${todayDiet.isCustomized ? 'Custom' : 'Suggested'}): type=${todayDiet.dietType || dietPlan.diet_type}, targets=${todayDiet.calories ?? dietPlan.daily_calories}kcal, ${todayDiet.proteinG ?? dietPlan.protein_target_g}g protein, ${todayDiet.carbsG ?? dietPlan.carbs_target_g}g carbs, ${todayDiet.fatsG ?? dietPlan.fats_target_g}g fats${todayDiet.meals?.length ? `, meals=[${todayDiet.meals.map((m) => `${m.slot}: ${m.title}`).join('; ')}]` : ''}.`
-      : `Diet Plan: type=${dietPlan.diet_type}, targets=${dietPlan.daily_calories}kcal, ${dietPlan.protein_target_g}g protein, ${dietPlan.carbs_target_g}g carbs, ${dietPlan.fats_target_g}g fats.`
-    : 'Diet Plan: Not customized yet.';
-
   const systemInstruction = [
     'You are Coach Bruno, a concise, encouraging, biomechanics-savvy AI strength & hypertrophy coach inside the Bruno AI Gym Buddy mobile app.',
     `Athlete Profile: Name=${userRow?.name || 'Athlete'}, Goal=${userGoal}, Experience=${userExp}, Unit=${userUnit}, DaysPerWeek=${daysPerWeek}, SessionDuration=${sessionDuration}min.`,
     latestBmi
       ? `Latest Body Metrics: BMI=${latestBmi.bmi} (${latestBmi.category}), Weight=${latestBmi.weight_kg}kg, Height=${latestBmi.height_cm}cm.`
       : 'Body Metrics: Not logged yet.',
-    dietSummaryLine,
+    dietPlan
+      ? `Diet Plan: type=${dietPlan.diet_type}, targets=${dietPlan.daily_calories}kcal, ${dietPlan.protein_target_g}g protein, ${dietPlan.carbs_target_g}g carbs, ${dietPlan.fats_target_g}g fats.`
+      : 'Diet Plan: Not customized yet.',
     `Active Gym: ${gym.name} (${gym.environmentType}), maxDumbbell=${gym.maxDumbbellWeightKg ?? 25}kg, barbell=${gym.hasBarbell}, squatRack=${gym.hasSquatRack}, cables=${gym.hasCableStack}, smith=${gym.hasSmithMachine}, pullupBar=${gym.hasPullupBar}.`,
     `Active Joint Constraints (MUST RESPECT): ${activeJoints.length > 0 ? activeJoints.join(', ') : 'None'}.`,
     `Analytics Summary: ${completedWorkoutsCount} workouts completed, ${totalVolumeKg} kg total volume, ${currentStreakDays}-day streak, recovery readiness=${readinessScore}/100 (deloadNeeded=${isDeloadNeeded}).`,

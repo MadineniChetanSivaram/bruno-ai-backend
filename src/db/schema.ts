@@ -450,3 +450,24 @@ export const notificationSettings = pgTable(
   },
   (table) => [uniqueIndex('notification_settings_user_id_unique').on(table.userId)],
 );
+
+export const passwordResetOtps = pgTable(
+  'password_reset_otps',
+  {
+    id: uuid('id').primaryKey().default(sql`gen_random_uuid()`),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    email: text('email').notNull(),
+    otpHash: text('otp_hash').notNull(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    attempts: integer('attempts').notNull().default(0),
+    verifiedAt: timestamp('verified_at', { withTimezone: true }),
+    usedAt: timestamp('used_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().default(sql`now()`),
+  },
+  (table) => [
+    index('password_reset_otps_user_id_idx').on(table.userId),
+    index('password_reset_otps_email_created_idx').on(table.email, table.createdAt),
+  ],
+);
