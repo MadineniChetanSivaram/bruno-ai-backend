@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, isNull, sql } from 'drizzle-orm';
 import { db } from '../../db/connection.js';
 import {
   dietPlans,
@@ -6,6 +6,7 @@ import {
   notificationSettings,
   programs,
   routines,
+  users,
   type ExpoPushTokenEntry,
   type NotificationType,
 } from '../../db/schema.js';
@@ -599,4 +600,31 @@ export async function dispatchScheduledDailyReminders(): Promise<{
   }
 
   return { checkedUsers: candidates.length, sentCount };
+}
+
+export async function broadcastNotification(params: {
+  type: NotificationType;
+  title: string;
+  body: string;
+  data?: Record<string, unknown>;
+}): Promise<{ targetedUsers: number; sentCount: number }> {
+  const activeUsers = await db
+    .select({ id: users.id })
+    .from(users)
+    .where(isNull(users.deletedAt))
+    .limit(500);
+
+  let sentCount = 0;
+  for (const u of activeUsers) {
+    const created = await createAndSendNotification({
+      userId: u.id,
+      type: params.type,
+      title: params.title,
+      body: params.body,
+      data: params.data,
+    });
+    if (created) sentCount += 1;
+  }
+
+  return { targetedUsers: activeUsers.length, sentCount };
 }

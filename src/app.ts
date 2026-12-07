@@ -9,6 +9,7 @@ import { registerRateLimiter, type RateLimiterOptions } from './plugins/rateLimi
 import { registerSwagger } from './plugins/swagger.js';
 import { apiV1Routes } from './routes/apiV1.js';
 import { healthRoutes } from './routes/health.js';
+import { notificationsConsoleRoutes } from './modules/notifications/notificationsConsole.routes.js';
 import { fail } from './utils/response.js';
 
 export const ERROR_CODES = {
@@ -121,6 +122,7 @@ export function buildApp(options?: AppOptions): FastifyInstance {
   app.register(registerRateLimiter, options?.rateLimit || {});
   app.register(registerSwagger);
   app.register(healthRoutes);
+  app.register(notificationsConsoleRoutes);
   app.register(apiV1Routes, { prefix: '/api/v1' });
 
   return app;

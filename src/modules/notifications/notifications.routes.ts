@@ -1,8 +1,10 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
+import { adminGuard } from '../../middleware/adminGuard.js';
 import { authGuard } from '../../middleware/authGuard.js';
 import { fail, ok } from '../../utils/response.js';
 import {
+  broadcastNotification,
   createAndSendNotification,
   deleteUserNotifications,
   dispatchScheduledDailyReminders,
@@ -62,6 +64,19 @@ const idParamSchema = z.object({
 
 const deleteQuerySchema = z.object({
   scope: z.enum(['read', 'all']).optional().default('all'),
+});
+
+const sendCustomSchema = z.object({
+  title: z.string().trim().min(1).max(120),
+  body: z.string().trim().min(1).max(500),
+  type: z
+    .enum(['workout_reminder', 'diet_update', 'overload_pr', 'coach_tip', 'streak', 'system'])
+    .optional()
+    .default('coach_tip'),
+  screen: z
+    .enum(['today', 'plan', 'ai', 'stats', 'profile'])
+    .optional()
+    .default('today'),
 });
 
 export async function notificationsRoutes(app: FastifyInstance): Promise<void> {
@@ -339,6 +354,63 @@ export async function notificationsRoutes(app: FastifyInstance): Promise<void> {
           bypassCategoryCheck: true,
         });
         return reply.status(201).send(ok({ notification: item }));
+      },
+    );
+
+    authed.post(
+      '/notifications/send',
+      {
+        schema: {
+          tags: ['Notifications'],
+          summary: 'Send a custom notification & Expo push to the authenticated user',
+          security: [{ bearerAuth: [] }],
+        },
+      },
+      async (request, reply) => {
+        const parsed = sendCustomSchema.safeParse(request.body);
+        if (!parsed.success) {
+          return reply
+            .status(400)
+            .send(fail('VALIDATION_ERROR', 'Invalid notification payload', parsed.error.issues));
+        }
+
+        const item = await createAndSendNotification({
+          userId: request.userId!,
+          type: parsed.data.type,
+          title: parsed.data.title,
+          body: parsed.data.body,
+          data: { screen: parsed.data.screen },
+          bypassCategoryCheck: true,
+        });
+        return reply.status(201).send(ok({ notification: item }));
+      },
+    );
+
+    authed.post(
+      '/notifications/broadcast',
+      {
+        preHandler: [adminGuard],
+        schema: {
+          tags: ['Notifications'],
+          summary: 'Admin broadcast notification to all active users',
+          security: [{ bearerAuth: [] }],
+        },
+      },
+      async (request, reply) => {
+        const parsed = sendCustomSchema.safeParse(request.body);
+        if (!parsed.success) {
+          return reply
+            .status(400)
+            .send(fail('VALIDATION_ERROR', 'Invalid broadcast payload', parsed.error.issues));
+        }
+
+        const result = await broadcastNotification({
+          type: parsed.data.type,
+          title: parsed.data.title,
+          body: parsed.data.body,
+          data: { screen: parsed.data.screen },
+        });
+        return reply.status(201).send(ok(result));
       },
     );
   });
