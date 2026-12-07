@@ -344,25 +344,6 @@ export interface DietMealItem {
   fatsG: number;
 }
 
-export interface DietDayPlan {
-  dayIndex: number;
-  dayName: string;
-  dietType: 'non_veg' | 'eggetarian' | 'veg' | 'vegan';
-  mealsPerDay: number;
-  allergies: string;
-  calories: number;
-  proteinG: number;
-  carbsG: number;
-  fatsG: number;
-  waterLiters: number;
-  workoutFocus?: string;
-  meals: DietMealItem[];
-  coachingTip: string;
-  aiPowered: boolean;
-  isCustomized?: boolean;
-  updatedAt: string;
-}
-
 export const dietPlans = pgTable(
   'diet_plans',
   {
@@ -381,10 +362,6 @@ export const dietPlans = pgTable(
     fatsTargetG: integer('fats_target_g').notNull(),
     waterLiters: doublePrecision('water_liters').notNull().default(3.0),
     mealsJson: jsonb('meals_json').$type<DietMealItem[]>().notNull(),
-    weeklyPlansJson: jsonb('weekly_plans_json')
-      .$type<Record<string, DietDayPlan>>()
-      .notNull()
-      .default({}),
     coachingTip: text('coaching_tip').notNull().default(''),
     aiPowered: boolean('ai_powered').notNull().default(false),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().default(sql`now()`),
@@ -410,4 +387,66 @@ export const coachMessages = pgTable(
     index('coach_messages_user_id_idx').on(table.userId),
     index('coach_messages_session_id_idx').on(table.userId, table.sessionId),
   ],
+);
+
+export type NotificationType =
+  | 'workout_reminder'
+  | 'diet_update'
+  | 'overload_pr'
+  | 'coach_tip'
+  | 'streak'
+  | 'system';
+
+export interface ExpoPushTokenEntry {
+  token: string;
+  platform: string;
+  updatedAt: string;
+}
+
+export const notifications = pgTable(
+  'notifications',
+  {
+    id: uuid('id').primaryKey().default(sql`gen_random_uuid()`),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    type: text('type', {
+      enum: ['workout_reminder', 'diet_update', 'overload_pr', 'coach_tip', 'streak', 'system'],
+    })
+      .notNull()
+      .default('system'),
+    title: text('title').notNull(),
+    body: text('body').notNull(),
+    dataJson: jsonb('data_json').$type<Record<string, unknown>>().notNull().default(sql`'{}'::jsonb`),
+    isRead: boolean('is_read').notNull().default(false),
+    pushedAt: timestamp('pushed_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().default(sql`now()`),
+  },
+  (table) => [
+    index('notifications_user_id_idx').on(table.userId),
+    index('notifications_user_read_idx').on(table.userId, table.isRead),
+  ],
+);
+
+export const notificationSettings = pgTable(
+  'notification_settings',
+  {
+    id: uuid('id').primaryKey().default(sql`gen_random_uuid()`),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    pushEnabled: boolean('push_enabled').notNull().default(true),
+    workoutReminders: boolean('workout_reminders').notNull().default(true),
+    dietReminders: boolean('diet_reminders').notNull().default(true),
+    coachUpdates: boolean('coach_updates').notNull().default(true),
+    reminderHour: integer('reminder_hour').notNull().default(8),
+    reminderMinute: integer('reminder_minute').notNull().default(0),
+    timezone: text('timezone').notNull().default('UTC'),
+    expoPushTokensJson: jsonb('expo_push_tokens_json')
+      .$type<ExpoPushTokenEntry[]>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().default(sql`now()`),
+  },
+  (table) => [uniqueIndex('notification_settings_user_id_unique').on(table.userId)],
 );

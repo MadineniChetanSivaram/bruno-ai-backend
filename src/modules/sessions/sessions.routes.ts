@@ -16,6 +16,7 @@ import {
   roundToPlateIncrement,
 } from '../../services/biomechanics.js';
 import { fail, ok } from '../../utils/response.js';
+import { createAndSendNotification } from '../notifications/notifications.service.js';
 import { hydrateProgram } from '../programs/programs.service.js';
 
 const sessionIdParamSchema = z.object({ sessionId: z.string().uuid() });
@@ -611,6 +612,18 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
       });
 
       const hydrated = await hydrateProgram(routine.programId);
+
+      void createAndSendNotification({
+        userId: request.userId!,
+        type: 'streak',
+        title: `Workout Complete: ${routine.splitName}`,
+        body:
+          parsedBody.data.jointSoreness === 'severe'
+            ? `Logged ${Math.round(totalVolumeKg)} kg total volume. Next week switched to deload for joint recovery.`
+            : `Logged ${Math.round(totalVolumeKg)} kg total volume across ${totalReps} reps.`,
+        data: { screen: 'stats', sessionId: session.id },
+      });
+
       return reply.status(200).send(ok({ session, program: hydrated }));
     },
   );

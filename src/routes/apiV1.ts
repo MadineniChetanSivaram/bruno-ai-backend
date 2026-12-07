@@ -5,6 +5,7 @@ import { coachRoutes } from '../modules/coach/coach.routes.js';
 import { constraintsRoutes } from '../modules/constraints/constraints.routes.js';
 import { exercisesRoutes } from '../modules/exercises/exercises.routes.js';
 import { gymProfilesRoutes } from '../modules/gym-profiles/gymProfiles.routes.js';
+import { notificationsRoutes } from '../modules/notifications/notifications.routes.js';
 import { nutritionRoutes } from '../modules/nutrition/nutrition.routes.js';
 import { overloadRoutes } from '../modules/overload/overload.routes.js';
 import { programsRoutes } from '../modules/programs/programs.routes.js';
@@ -30,4 +31,5 @@ export async function apiV1Routes(app: FastifyInstance): Promise<void> {
   await app.register(coachRoutes);
   await app.register(bmiRoutes);
   await app.register(nutritionRoutes);
+  await app.register(notificationsRoutes);
 }

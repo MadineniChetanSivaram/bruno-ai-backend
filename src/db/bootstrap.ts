@@ -254,14 +254,42 @@ export async function ensureSchemaReady(): Promise<void> {
       fats_target_g integer NOT NULL,
       water_liters double precision NOT NULL DEFAULT 3.0,
       meals_json jsonb NOT NULL DEFAULT '[]'::jsonb,
-      weekly_plans_json jsonb NOT NULL DEFAULT '{}'::jsonb,
       coaching_tip text NOT NULL DEFAULT '',
       ai_powered boolean NOT NULL DEFAULT false,
       updated_at timestamptz NOT NULL DEFAULT now()
     );
 
-    ALTER TABLE diet_plans ADD COLUMN IF NOT EXISTS weekly_plans_json jsonb NOT NULL DEFAULT '{}'::jsonb;
-
     CREATE UNIQUE INDEX IF NOT EXISTS diet_plans_user_id_unique ON diet_plans(user_id);
+
+    CREATE TABLE IF NOT EXISTS notifications (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      type text NOT NULL DEFAULT 'system',
+      title text NOT NULL,
+      body text NOT NULL,
+      data_json jsonb NOT NULL DEFAULT '{}'::jsonb,
+      is_read boolean NOT NULL DEFAULT false,
+      pushed_at timestamptz,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+
+    CREATE INDEX IF NOT EXISTS notifications_user_id_idx ON notifications(user_id);
+    CREATE INDEX IF NOT EXISTS notifications_user_read_idx ON notifications(user_id, is_read);
+
+    CREATE TABLE IF NOT EXISTS notification_settings (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      push_enabled boolean NOT NULL DEFAULT true,
+      workout_reminders boolean NOT NULL DEFAULT true,
+      diet_reminders boolean NOT NULL DEFAULT true,
+      coach_updates boolean NOT NULL DEFAULT true,
+      reminder_hour integer NOT NULL DEFAULT 8,
+      reminder_minute integer NOT NULL DEFAULT 0,
+      timezone text NOT NULL DEFAULT 'UTC',
+      expo_push_tokens_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS notification_settings_user_id_unique ON notification_settings(user_id);
   `);
 }
