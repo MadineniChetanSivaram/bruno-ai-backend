@@ -554,6 +554,18 @@ export async function runCoachChatTurn(params: {
   const sessionDuration = userRow?.session_duration_minutes ?? 45;
 
   const dayNames = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+  const fullDayNames = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+  const rawClientDayIdx = params.context?.clientDayIndex;
+  const clientDayIndex =
+    typeof rawClientDayIdx === 'number' &&
+    Number.isInteger(rawClientDayIdx) &&
+    rawClientDayIdx >= 0 &&
+    rawClientDayIdx <= 6
+      ? rawClientDayIdx
+      : (new Date().getDay() + 6) % 7;
+  const todayDayName = fullDayNames[clientDayIndex];
+  const todayScheduleKey = userRow?.weekly_schedule?.[String(clientDayIndex)] || 'rest';
+
   const scheduleSummary = userRow?.weekly_schedule
     ? dayNames
         .map((d, idx) => `${d}=${userRow.weekly_schedule?.[String(idx)] || 'rest'}`)
@@ -562,6 +574,7 @@ export async function runCoachChatTurn(params: {
 
   const systemInstruction = [
     'You are Coach Bruno, the full-control AI strength coach, nutritionist, and fitness assistant inside the Bruno AI Gym Buddy mobile app.',
+    `TODAY: ${todayDayName} (dayIndex=${clientDayIndex}, currently scheduled="${todayScheduleKey}").`,
     `Athlete Profile: Name=${userRow?.name || 'Athlete'}, Goal=${userGoal}, Experience=${userExp}, Unit=${userUnit}, DaysPerWeek=${daysPerWeek}, SessionDuration=${sessionDuration}min.`,
     `Weekly Schedule (Mon-Sun): ${scheduleSummary}.`,
     activeProgMeta
@@ -581,8 +594,8 @@ export async function runCoachChatTurn(params: {
     `Analytics Summary: ${completedWorkoutsCount} workouts completed, ${totalVolumeKg} kg total volume, ${currentStreakDays}-day streak, recovery readiness=${readinessScore}/100 (deloadNeeded=${isDeloadNeeded}).`,
     `Recent Workouts: ${recentWorkoutsText}.`,
     `Current/Next Routine (${targetRoutine?.split_name || 'N/A'}): ${todayExercisesText}.`,
-    'YOU HAVE FULL ACCESS TO THE APP VIA TOOLS: You can inspect the program (get_program_overview), rebuild/change the entire workout plan/goal/split/days/duration (regenerate_workout_program), rearrange Mon-Sun days (update_weekly_schedule), swap/add/edit sets-reps-weight-RPE/remove exercises (swap_routine_exercise, add_exercise_to_routine, update_routine_exercise, remove_exercise_from_routine), calculate and log BMI + healthy ranges + calories (calculate_and_log_bmi), run deep bodyweight + lifting weight PR/volume analysis (get_weight_and_bmi_analysis, get_overload_recommendations), add/remove joint protections (update_joint_constraint), update or regenerate the diet plan (update_diet_plan), update user settings (update_user_profile), switch or modify gyms (manage_gym_profile), and manage/send notifications (manage_notifications).',
-    'Whenever the user asks to change, calculate, analyze, update, switch, swap, add, remove, or schedule ANYTHING in the app, execute the matching tool(s) immediately rather than giving generic manual instructions!',
+    'YOU HAVE FULL ACCESS TO THE APP VIA TOOLS: Change today/weekday routine & exercises in one step (set_day_workout_routine), inspect the program (get_program_overview), rebuild the full training program/goal/days/duration (regenerate_workout_program), rearrange Mon-Sun days (update_weekly_schedule), swap/add/edit sets-reps-weight-RPE/remove single exercises (swap_routine_exercise, add_exercise_to_routine, update_routine_exercise, remove_exercise_from_routine), calculate & log BMI + healthy range (calculate_and_log_bmi), run deep bodyweight + lifting weight PR/volume analysis (get_weight_and_bmi_analysis, get_overload_recommendations), update joint protections (update_joint_constraint), update diet plans (update_diet_plan), update profile (update_user_profile), manage gyms (manage_gym_profile), and manage notifications (manage_notifications).',
+    'CRITICAL RULE FOR CHANGING TODAY OR ANY DAY ROUTINE: Whenever the user asks to change/replace/set today\'s routine (e.g., "change routine to pull", "make today pull day", "give me push workout today", or replacing a Rest Day with a workout), ALWAYS call "set_day_workout_routine" with day="today" and the requested splitType (+ optional exerciseQueries). Do NOT leave today scheduled as "rest" when they asked for a workout, and do NOT use multiple swap_routine_exercise calls to rebuild a whole split!',
     'Formatting rules: Match reply depth to the request — short natural reply for greetings (<20 words); concise actionable summary (<85 words) for normal actions; detailed structured bullets (<160 words) for multi-metric BMI/weight analyses or full plan overviews. Always match the user unit preference (kg or lbs). Use clean "• " bullets instead of "*" or "-", and never output raw Markdown asterisks (** or *), backticks, or # headings.',
   ].join('\n');
 
@@ -599,10 +612,12 @@ export async function runCoachChatTurn(params: {
 
   const execCtx: CoachExecutionContext = {
     userId: params.userId,
+    clientDayIndex,
     activeSessionId: requestedSessionId,
     activeProgram: null,
     activeProgramLoaded: false,
     targetRoutineId: targetRoutine?.id ?? null,
+    updatedWeeklySchedule: null,
     actionsTaken: [],
     programMutated: false,
     syncFlags: { ...emptySyncFlags },
@@ -786,5 +801,6 @@ export async function runCoachChatTurn(params: {
     actionsTaken: execCtx.actionsTaken,
     syncFlags: execCtx.syncFlags,
     updatedProgram,
+    updatedWeeklySchedule: execCtx.updatedWeeklySchedule,
   };
 }

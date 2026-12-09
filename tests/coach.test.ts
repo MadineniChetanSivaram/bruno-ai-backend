@@ -18,6 +18,7 @@ describe('coach service', () => {
 
   it('exposes full-app tool definitions and computes BMI categories accurately', () => {
     const toolNames = new Set(COACH_TOOLS.map((t) => t.name));
+    expect(toolNames.has('set_day_workout_routine')).toBe(true);
     expect(toolNames.has('regenerate_workout_program')).toBe(true);
     expect(toolNames.has('update_weekly_schedule')).toBe(true);
     expect(toolNames.has('calculate_and_log_bmi')).toBe(true);

@@ -340,60 +340,25 @@ export async function generateProgramForUser(params: {
         usedInSession.add(exDef.id);
         usedInCategory.add(exDef.id);
 
-        let weight = calculateStartingWeight(exDef, gym, userGoal, userExp);
-        if (week > 1 && !isDeload) {
-          const weeklyBump =
-            exDef.primaryMuscleGroup === 'quads' || exDef.primaryMuscleGroup === 'hamstrings'
-              ? 5
-              : 2.5;
-          weight += weeklyBump * (week - 1);
-        } else if (isDeload) {
-          weight = Math.max(2.5, Math.round((weight * 0.7) / 2.5) * 2.5);
-        }
-
-        let targetReps = `${exDef.defaultRepsMin} - ${exDef.defaultRepsMax}`;
-        let targetSets = isDeload ? 2 : exDef.defaultSets;
-        let targetRpe = isDeload ? 6.5 : exDef.defaultRpe;
-        let customCue = exDef.cueNote;
-
-        if (userGoal === 'strength') {
-          targetReps = exDef.isCompound ? '3 - 6' : '6 - 8';
-          targetSets = isDeload ? 2 : userExp === 'advanced' ? 5 : userExp === 'intermediate' ? 4 : 3;
-          targetRpe = isDeload ? 6.5 : exDef.isCompound ? 9.0 : 8.5;
-          if (exDef.isCompound) {
-            customCue =
-              'Strength focus: Rest 2.5–3 min. Drive explosively, brace core tight, prioritize raw mechanical load.';
-          }
-        } else if (userGoal === 'muscle') {
-          targetReps = exDef.isCompound ? '8 - 10' : '10 - 12';
-          targetSets = isDeload ? 2 : userExp === 'advanced' ? 4 : 3;
-          targetRpe = isDeload ? 6.5 : 8.0;
-          customCue =
-            'Hypertrophy focus: 3-second eccentric stretch. Squeeze peak contraction, continuous muscle tension.';
-        } else if (userGoal === 'fitness') {
-          targetReps = '12 - 15';
-          targetSets = isDeload ? 2 : 3;
-          targetRpe = isDeload ? 6.0 : 7.5;
-          customCue =
-            'Endurance & stamina focus: Smooth continuous cadence, 45-60s rest between sets.';
-        } else if (userGoal === 'recomp') {
-          targetReps = exDef.isCompound ? '6 - 8' : '12 - 15';
-          targetSets = isDeload ? 2 : userExp === 'beginner' ? 3 : 4;
-          targetRpe = isDeload ? 6.5 : 8.5;
-          customCue =
-            'Recomp focus: Heavy compound foundation paired with high-lactate hypertrophy finisher.';
-        }
+        const prescribed = buildExercisePrescription({
+          exercise: exDef,
+          gym,
+          goal: userGoal,
+          experience: userExp,
+          week,
+          isDeload,
+        });
 
         rxRowsToInsert.push({
           routineId,
           exerciseId: exDef.id,
           userId: params.userId,
           sortOrder: sortOrder++,
-          targetSets,
-          targetReps,
-          targetWeightKg: weight,
-          targetRpe,
-          cueNote: customCue,
+          targetSets: prescribed.targetSets,
+          targetReps: prescribed.targetReps,
+          targetWeightKg: prescribed.targetWeightKg,
+          targetRpe: prescribed.targetRpe,
+          cueNote: prescribed.cueNote,
           isCompleted: false,
         });
       }
@@ -408,6 +373,333 @@ export async function generateProgramForUser(params: {
   }
 
   return hydrateProgram(createdProgram.id);
+}
+
+type GoalType = 'strength' | 'muscle' | 'fitness' | 'recomp';
+type ExpType = 'beginner' | 'intermediate' | 'advanced';
+
+export function buildExercisePrescription(params: {
+  exercise: ExerciseRow;
+  gym: GymProfileRow;
+  goal: GoalType;
+  experience: ExpType;
+  week?: number;
+  isDeload?: boolean;
+}): {
+  targetWeightKg: number;
+  targetSets: number;
+  targetReps: string;
+  targetRpe: number;
+  cueNote: string;
+} {
+  const { exercise: exDef, gym, goal: userGoal, experience: userExp, week = 1, isDeload = false } =
+    params;
+
+  let weight = calculateStartingWeight(exDef, gym, userGoal, userExp);
+  if (week > 1 && !isDeload) {
+    const weeklyBump =
+      exDef.primaryMuscleGroup === 'quads' || exDef.primaryMuscleGroup === 'hamstrings'
+        ? 5
+        : 2.5;
+    weight += weeklyBump * (week - 1);
+  } else if (isDeload) {
+    weight = Math.max(2.5, Math.round((weight * 0.7) / 2.5) * 2.5);
+  }
+
+  let targetReps = `${exDef.defaultRepsMin} - ${exDef.defaultRepsMax}`;
+  let targetSets = isDeload ? 2 : exDef.defaultSets;
+  let targetRpe = isDeload ? 6.5 : exDef.defaultRpe;
+  let customCue = exDef.cueNote;
+
+  if (userGoal === 'strength') {
+    targetReps = exDef.isCompound ? '3 - 6' : '6 - 8';
+    targetSets = isDeload ? 2 : userExp === 'advanced' ? 5 : userExp === 'intermediate' ? 4 : 3;
+    targetRpe = isDeload ? 6.5 : exDef.isCompound ? 9.0 : 8.5;
+    if (exDef.isCompound) {
+      customCue =
+        'Strength focus: Rest 2.5–3 min. Drive explosively, brace core tight, prioritize raw mechanical load.';
+    }
+  } else if (userGoal === 'muscle') {
+    targetReps = exDef.isCompound ? '8 - 10' : '10 - 12';
+    targetSets = isDeload ? 2 : userExp === 'advanced' ? 4 : 3;
+    targetRpe = isDeload ? 6.5 : 8.0;
+    customCue =
+      'Hypertrophy focus: 3-second eccentric stretch. Squeeze peak contraction, continuous muscle tension.';
+  } else if (userGoal === 'fitness') {
+    targetReps = '12 - 15';
+    targetSets = isDeload ? 2 : 3;
+    targetRpe = isDeload ? 6.0 : 7.5;
+    customCue =
+      'Endurance & stamina focus: Smooth continuous cadence, 45-60s rest between sets.';
+  } else if (userGoal === 'recomp') {
+    targetReps = exDef.isCompound ? '6 - 8' : '12 - 15';
+    targetSets = isDeload ? 2 : userExp === 'beginner' ? 3 : 4;
+    targetRpe = isDeload ? 6.5 : 8.5;
+    customCue =
+      'Recomp focus: Heavy compound foundation paired with high-lactate hypertrophy finisher.';
+  }
+
+  return {
+    targetWeightKg: weight,
+    targetSets,
+    targetReps,
+    targetRpe,
+    cueNote: customCue,
+  };
+}
+
+export type DaySplitKey =
+  | 'push'
+  | 'pull'
+  | 'legs'
+  | 'upper'
+  | 'lower'
+  | 'full_body'
+  | 'core'
+  | 'rest';
+
+const SPLIT_DAY_DEFINITIONS: Record<
+  Exclude<DaySplitKey, 'rest'>,
+  { name: string; splitCategory: string; muscles: string[] }
+> = {
+  push: {
+    name: 'Push: Chest, Shoulders & Triceps',
+    splitCategory: 'Push',
+    muscles: ['chest', 'shoulders', 'triceps', 'chest', 'shoulders', 'triceps'],
+  },
+  pull: {
+    name: 'Pull: Back, Rear Delts & Biceps',
+    splitCategory: 'Pull',
+    muscles: ['back', 'biceps', 'back', 'shoulders', 'biceps', 'core'],
+  },
+  legs: {
+    name: 'Legs: Quads, Hamstrings & Calves',
+    splitCategory: 'Legs',
+    muscles: ['quads', 'hamstrings', 'calves', 'quads', 'hamstrings', 'core'],
+  },
+  upper: {
+    name: 'Upper Body Power & Hypertrophy',
+    splitCategory: 'Upper',
+    muscles: ['chest', 'back', 'shoulders', 'biceps', 'triceps', 'chest'],
+  },
+  lower: {
+    name: 'Lower Body Strength & Quads',
+    splitCategory: 'Lower',
+    muscles: ['quads', 'hamstrings', 'calves', 'core', 'quads', 'hamstrings'],
+  },
+  full_body: {
+    name: 'Full Body Power & Strength',
+    splitCategory: 'Full Body',
+    muscles: ['quads', 'chest', 'back', 'shoulders', 'hamstrings', 'core'],
+  },
+  core: {
+    name: 'Core, Conditioning & Mobility',
+    splitCategory: 'Core',
+    muscles: ['core', 'core', 'shoulders', 'back', 'core', 'calves'],
+  },
+};
+
+/**
+ * Updates the weekly schedule for a specific day (0=Mon..6=Sun) AND ensures a matching,
+ * uncompleted, injury-safe routine exists with clean exercises for that split.
+ */
+export async function setDayRoutineForUser(params: {
+  userId: string;
+  dayIndex: number;
+  splitType: DaySplitKey;
+  customTitle?: string;
+  exerciseQueries?: string[];
+}): Promise<{
+  weeklySchedule: Record<number, string>;
+  program: ProgramHydrated | null;
+  routineId: string | null;
+  routineName: string;
+  exercises: Array<{
+    name: string;
+    targetSets: number;
+    targetReps: string;
+    targetWeightKg: number;
+  }>;
+}> {
+  const safeDayIdx = Math.max(0, Math.min(6, Math.round(params.dayIndex)));
+  const [userRow] = await db
+    .select()
+    .from(users)
+    .where(and(eq(users.id, params.userId), isNull(users.deletedAt)))
+    .limit(1);
+
+  if (!userRow) {
+    throw new Error('User not found');
+  }
+
+  const nextSchedule: Record<number, string> = {
+    0: 'push',
+    1: 'rest',
+    2: 'pull',
+    3: 'rest',
+    4: 'legs',
+    5: 'rest',
+    6: 'rest',
+    ...((userRow.weeklySchedule as Record<number, string>) || {}),
+    [safeDayIdx]: params.splitType,
+  };
+
+  await db
+    .update(users)
+    .set({ weeklySchedule: nextSchedule, updatedAt: new Date() })
+    .where(eq(users.id, params.userId));
+
+  let activeProg = await getActiveProgramForUser(params.userId);
+  if (params.splitType === 'rest') {
+    return {
+      weeklySchedule: nextSchedule,
+      program: activeProg,
+      routineId: null,
+      routineName: 'Rest Day',
+      exercises: [],
+    };
+  }
+
+  if (!activeProg) {
+    activeProg = await generateProgramForUser({ userId: params.userId });
+  }
+  if (!activeProg) {
+    throw new Error('Could not load or generate active program');
+  }
+
+  const splitDef = SPLIT_DAY_DEFINITIONS[params.splitType];
+  const desiredTitle = params.customTitle?.trim() || splitDef.name;
+  const userGoal = (userRow.goal || 'strength') as GoalType;
+  const userExp = (userRow.experienceLevel || 'intermediate') as ExpType;
+  const sessionDuration = userRow.sessionDurationMinutes ?? 45;
+  const exerciseLimit = sessionDuration <= 30 ? 4 : sessionDuration <= 45 ? 5 : 6;
+
+  const { gym, activeJoints } = await getUserActiveGymAndConstraints(
+    params.userId,
+    activeProg.gymProfileId,
+  );
+  const allExercises = await db
+    .select()
+    .from(exercises)
+    .where(or(isNull(exercises.userId), eq(exercises.userId, params.userId)));
+
+  const eligible = allExercises.filter(
+    (ex) =>
+      isEquipmentAvailable(ex.requiredEquipment, gym) &&
+      isSafeFromInjuries(ex.contraindicatedInjuries, activeJoints),
+  );
+  const poolToPick = eligible.length > 0 ? eligible : allExercises;
+
+  const chosenExercises: ExerciseRow[] = [];
+  const usedIds = new Set<string>();
+
+  if (Array.isArray(params.exerciseQueries) && params.exerciseQueries.length > 0) {
+    for (const q of params.exerciseQueries) {
+      const lower = String(q || '').toLowerCase().trim();
+      if (!lower) continue;
+      const found =
+        poolToPick.find((e) => e.name.toLowerCase().includes(lower) && !usedIds.has(e.id)) ||
+        allExercises.find((e) => e.name.toLowerCase().includes(lower) && !usedIds.has(e.id));
+      if (found) {
+        usedIds.add(found.id);
+        chosenExercises.push(found);
+      }
+    }
+  }
+
+  for (const muscle of splitDef.muscles) {
+    if (chosenExercises.length >= exerciseLimit) break;
+    const candidates = poolToPick
+      .filter((e) => e.primaryMuscleGroup === muscle && !usedIds.has(e.id))
+      .sort((a, b) => (b.isCompound ? 1 : 0) - (a.isCompound ? 1 : 0));
+    if (candidates[0]) {
+      usedIds.add(candidates[0].id);
+      chosenExercises.push(candidates[0]);
+    }
+  }
+
+  const currentWeekSessions = activeProg.sessions.filter(
+    (s) => s.weekNumber === activeProg!.currentWeek,
+  );
+
+  // Prefer replacing an uncompleted routine already matching splitType, or an uncompleted routine
+  // occupying that weekday slot (if not already a completed session); otherwise insert fresh routine.
+  let targetRoutine =
+    currentWeekSessions.find((s) => !s.isCompleted && s.routineKey === params.splitType) ||
+    currentWeekSessions.find((s) => !s.isCompleted && s.dayNumber === safeDayIdx + 1);
+
+  let routineId: string;
+  if (targetRoutine) {
+    routineId = targetRoutine.id;
+    await db
+      .update(routines)
+      .set({
+        routineKey: params.splitType,
+        splitName: desiredTitle,
+        splitCategory: splitDef.splitCategory,
+        isCompleted: false,
+        completedAt: null,
+        updatedAt: new Date(),
+      })
+      .where(eq(routines.id, routineId));
+
+    await db.delete(routineExercises).where(eq(routineExercises.routineId, routineId));
+  } else {
+    routineId = crypto.randomUUID();
+    await db.insert(routines).values({
+      id: routineId,
+      programId: activeProg.id,
+      userId: params.userId,
+      weekNumber: activeProg.currentWeek,
+      dayNumber: safeDayIdx + 1,
+      routineKey: params.splitType,
+      splitName: desiredTitle,
+      splitCategory: splitDef.splitCategory,
+      estimatedDurationMin: sessionDuration,
+      isCompleted: false,
+    });
+  }
+
+  const rxValues = chosenExercises.map((exDef, sortOrder) => {
+    const prescribed = buildExercisePrescription({
+      exercise: exDef,
+      gym,
+      goal: userGoal,
+      experience: userExp,
+      week: activeProg!.currentWeek,
+      isDeload: activeProg!.isDeloadWeek,
+    });
+    return {
+      routineId,
+      exerciseId: exDef.id,
+      userId: params.userId,
+      sortOrder,
+      targetSets: prescribed.targetSets,
+      targetReps: prescribed.targetReps,
+      targetWeightKg: prescribed.targetWeightKg,
+      targetRpe: prescribed.targetRpe,
+      cueNote: prescribed.cueNote,
+      isCompleted: false,
+    };
+  });
+
+  if (rxValues.length > 0) {
+    await db.insert(routineExercises).values(rxValues);
+  }
+
+  const hydrated = await hydrateProgram(activeProg.id);
+  return {
+    weeklySchedule: nextSchedule,
+    program: hydrated,
+    routineId,
+    routineName: desiredTitle,
+    exercises: chosenExercises.map((ex, idx) => ({
+      name: ex.name,
+      targetSets: rxValues[idx]?.targetSets ?? ex.defaultSets,
+      targetReps: rxValues[idx]?.targetReps ?? `${ex.defaultRepsMin} - ${ex.defaultRepsMax}`,
+      targetWeightKg: rxValues[idx]?.targetWeightKg ?? 20,
+    })),
+  };
 }
 
 export async function getActiveProgramForUser(userId: string): Promise<ProgramHydrated | null> {

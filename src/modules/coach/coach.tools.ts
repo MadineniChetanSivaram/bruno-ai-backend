@@ -34,10 +34,12 @@ import {
 import { getRecoverySummaryForUser } from '../overload/overload.routes.js';
 import {
   createCustomExerciseIfNeeded,
+  type DaySplitKey,
   generateProgramForUser,
   getActiveProgramForUser,
   getUserActiveGymAndConstraints,
   type ProgramHydrated,
+  setDayRoutineForUser,
 } from '../programs/programs.service.js';
 
 export const VALID_JOINTS = new Set([
@@ -63,6 +65,7 @@ const VALID_SCHEDULE_VALUES = new Set([
   'upper',
   'lower',
   'full_body',
+  'core',
   'rest',
 ]);
 
@@ -108,10 +111,12 @@ export interface CoachSyncFlags {
 
 export interface CoachExecutionContext {
   userId: string;
+  clientDayIndex: number;
   activeSessionId?: string | null;
   activeProgram: ProgramHydrated | null;
   activeProgramLoaded: boolean;
   targetRoutineId: string | null;
+  updatedWeeklySchedule: Record<number, string> | null;
   actionsTaken: string[];
   programMutated: boolean;
   syncFlags: CoachSyncFlags;
@@ -499,6 +504,37 @@ export const COACH_TOOLS = [
   },
   {
     type: 'function' as const,
+    name: 'set_day_workout_routine',
+    description:
+      'Set or change the workout routine for today (or any weekday Mon-Sun) to a split like push, pull, legs, upper, lower, full_body, core, or rest. Updates both the weekly calendar schedule and replaces/builds clean matching exercises in the active program so Today Training immediately reflects the new routine.',
+    parameters: {
+      type: 'object',
+      properties: {
+        day: {
+          type: 'string',
+          description:
+            'Target day: "today", "tomorrow", or weekday name ("monday".."sunday"). Defaults to "today".',
+        },
+        splitType: {
+          type: 'string',
+          enum: ['push', 'pull', 'legs', 'upper', 'lower', 'full_body', 'core', 'rest'],
+          description: 'Desired workout split or "rest".',
+        },
+        customTitle: {
+          type: 'string',
+          description: 'Optional display title (e.g. "Pull Day - Back & Biceps Strength").',
+        },
+        exerciseQueries: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional list of specific exercise names the user requested for this session.',
+        },
+      },
+      required: ['splitType'],
+    },
+  },
+  {
+    type: 'function' as const,
     name: 'get_program_overview',
     description:
       'Inspect the full active training program, weekly Mon-Sun schedule, and routines with exercises/sets/reps/weights.',
@@ -555,6 +591,42 @@ async function resolveTargetRoutine(
     ctx.activeProgram.sessions[0] ||
     null
   );
+}
+
+async function findRoutineAndExercise(
+  ctx: CoachExecutionContext,
+  exerciseQuery: string,
+  routineQuery?: string,
+) {
+  const preferred = await resolveTargetRoutine(ctx, routineQuery);
+  if (!preferred || !ctx.activeProgram) {
+    return { routine: null, target: null };
+  }
+
+  const q = exerciseQuery.toLowerCase().trim();
+  const matchExercise = (s: NonNullable<typeof preferred>) =>
+    s.exercises.find(
+      (e) => e.name.toLowerCase().includes(q) || q.includes(e.name.toLowerCase()),
+    ) || null;
+
+  const directMatch = matchExercise(preferred);
+  if (directMatch || routineQuery?.trim()) {
+    return { routine: preferred, target: directMatch };
+  }
+
+  // Fallback across uncompleted sessions in active program if not found in preferred routine
+  const ordered = [
+    ...ctx.activeProgram.sessions.filter((s) => !s.isCompleted && s.id !== preferred.id),
+    ...ctx.activeProgram.sessions.filter((s) => s.isCompleted && s.id !== preferred.id),
+  ];
+  for (const sess of ordered) {
+    const found = matchExercise(sess);
+    if (found) {
+      return { routine: sess, target: found };
+    }
+  }
+
+  return { routine: preferred, target: null };
 }
 
 export async function executeCoachTool(
@@ -622,12 +694,9 @@ export async function executeCoachTool(
     const routineQuery = typeof args.routineQuery === 'string' ? args.routineQuery : undefined;
     const applyToProgram = args.applyToProgram !== false;
 
-    const routine = await resolveTargetRoutine(ctx, routineQuery);
+    const { routine, target } = await findRoutineAndExercise(ctx, currQuery, routineQuery);
     if (!routine) return { error: 'No active routine found to swap.' };
 
-    const target = routine.exercises.find(
-      (e) => e.name.toLowerCase().includes(currQuery) || currQuery.includes(e.name.toLowerCase()),
-    );
     if (!target) {
       return {
         error: `Could not find "${args.currentExerciseName}" in ${routine.splitName}. Exercises in routine: ${routine.exercises.map((e) => e.name).join(', ')}`,
@@ -777,12 +846,9 @@ export async function executeCoachTool(
   if (toolName === 'update_routine_exercise') {
     const query = String(args.exerciseName || '').toLowerCase().trim();
     const routineQuery = typeof args.routineQuery === 'string' ? args.routineQuery : undefined;
-    const routine = await resolveTargetRoutine(ctx, routineQuery);
+    const { routine, target } = await findRoutineAndExercise(ctx, query, routineQuery);
     if (!routine) return { error: 'No active routine found.' };
 
-    const target = routine.exercises.find(
-      (e) => e.name.toLowerCase().includes(query) || query.includes(e.name.toLowerCase()),
-    );
     if (!target) {
       return {
         error: `Could not find "${args.exerciseName}" in ${routine.splitName}. Available: ${routine.exercises.map((e) => e.name).join(', ')}`,
@@ -843,12 +909,9 @@ export async function executeCoachTool(
   if (toolName === 'remove_exercise_from_routine') {
     const query = String(args.exerciseName || '').toLowerCase().trim();
     const routineQuery = typeof args.routineQuery === 'string' ? args.routineQuery : undefined;
-    const routine = await resolveTargetRoutine(ctx, routineQuery);
+    const { routine, target } = await findRoutineAndExercise(ctx, query, routineQuery);
     if (!routine) return { error: 'No active routine found.' };
 
-    const target = routine.exercises.find(
-      (e) => e.name.toLowerCase().includes(query) || query.includes(e.name.toLowerCase()),
-    );
     if (!target) {
       return {
         error: `Could not find "${args.exerciseName}" in ${routine.splitName}.`,
@@ -924,6 +987,7 @@ export async function executeCoachTool(
     ctx.activeProgram = program;
     ctx.activeProgramLoaded = true;
     ctx.programMutated = true;
+    ctx.updatedWeeklySchedule = weeklySchedule;
     ctx.syncFlags.programUpdated = true;
     ctx.syncFlags.profileUpdated = true;
     ctx.syncFlags.scheduleUpdated = true;
@@ -947,6 +1011,64 @@ export async function executeCoachTool(
     };
   }
 
+  if (toolName === 'set_day_workout_routine') {
+    const rawDay = String(args.day || 'today').trim().toLowerCase();
+    const dayIdx =
+      rawDay === 'today'
+        ? ctx.clientDayIndex
+        : rawDay === 'tomorrow'
+          ? (ctx.clientDayIndex + 1) % 7
+          : DAY_INDEX_MAP[rawDay];
+
+    if (dayIdx === undefined) {
+      return { error: `Invalid day "${args.day}". Use "today" or Monday-Sunday.` };
+    }
+
+    const splitType = String(args.splitType || '')
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, '_');
+    if (!VALID_SCHEDULE_VALUES.has(splitType)) {
+      return {
+        error: `Invalid splitType "${args.splitType}". Choose push, pull, legs, upper, lower, full_body, core, or rest.`,
+      };
+    }
+
+    const exerciseQueries = Array.isArray(args.exerciseQueries)
+      ? args.exerciseQueries.map((q) => String(q))
+      : undefined;
+
+    const result = await setDayRoutineForUser({
+      userId: ctx.userId,
+      dayIndex: dayIdx,
+      splitType: splitType as DaySplitKey,
+      customTitle: typeof args.customTitle === 'string' ? args.customTitle : undefined,
+      exerciseQueries,
+    });
+
+    if (result.routineId) {
+      ctx.targetRoutineId = result.routineId;
+    }
+    ctx.activeProgram = result.program;
+    ctx.activeProgramLoaded = true;
+    ctx.programMutated = true;
+    ctx.updatedWeeklySchedule = result.weeklySchedule;
+    ctx.syncFlags.programUpdated = true;
+    ctx.syncFlags.scheduleUpdated = true;
+    ctx.syncFlags.profileUpdated = true;
+    ctx.actionsTaken.push(`Set ${DAY_NAMES[dayIdx]} → ${result.routineName}`);
+
+    return {
+      success: true,
+      day: DAY_NAMES[dayIdx],
+      dayIndex: dayIdx,
+      splitType,
+      routineName: result.routineName,
+      exercises: result.exercises,
+      updatedSchedule: result.weeklySchedule,
+    };
+  }
+
   if (toolName === 'update_weekly_schedule') {
     const rawMap =
       args.dayUpdates && typeof args.dayUpdates === 'object'
@@ -966,7 +1088,13 @@ export async function executeCoachTool(
 
     const appliedChanges: string[] = [];
     for (const [rawDay, rawSplit] of Object.entries(rawMap)) {
-      const idx = DAY_INDEX_MAP[rawDay.trim().toLowerCase()];
+      const lowerDay = rawDay.trim().toLowerCase();
+      const idx =
+        lowerDay === 'today'
+          ? ctx.clientDayIndex
+          : lowerDay === 'tomorrow'
+            ? (ctx.clientDayIndex + 1) % 7
+            : DAY_INDEX_MAP[lowerDay];
       const split = String(rawSplit || '').trim().toLowerCase().replace(/\s+/g, '_');
       if (idx !== undefined && VALID_SCHEDULE_VALUES.has(split)) {
         currentSchedule[idx] = split;
@@ -976,7 +1104,7 @@ export async function executeCoachTool(
 
     if (appliedChanges.length === 0) {
       return {
-        error: 'Provide valid day names (Monday-Sunday) mapped to push/pull/legs/upper/lower/full_body/rest.',
+        error: 'Provide valid day names ("today", Monday-Sunday) mapped to push/pull/legs/upper/lower/full_body/core/rest.',
       };
     }
 
@@ -985,6 +1113,7 @@ export async function executeCoachTool(
       .set({ weeklySchedule: currentSchedule, updatedAt: new Date() })
       .where(eq(users.id, ctx.userId));
 
+    ctx.updatedWeeklySchedule = currentSchedule;
     ctx.syncFlags.scheduleUpdated = true;
     ctx.syncFlags.profileUpdated = true;
     ctx.actionsTaken.push(`Updated schedule (${appliedChanges.join(', ')})`);
