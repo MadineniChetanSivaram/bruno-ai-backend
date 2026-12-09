@@ -407,13 +407,12 @@ export function buildExercisePrescription(params: {
   }
 
   let targetReps = `${exDef.defaultRepsMin} - ${exDef.defaultRepsMax}`;
-  let targetSets = isDeload ? 2 : exDef.defaultSets;
+  const targetSets = isDeload ? 2 : 3;
   let targetRpe = isDeload ? 6.5 : exDef.defaultRpe;
   let customCue = exDef.cueNote;
 
   if (userGoal === 'strength') {
     targetReps = exDef.isCompound ? '3 - 6' : '6 - 8';
-    targetSets = isDeload ? 2 : userExp === 'advanced' ? 5 : userExp === 'intermediate' ? 4 : 3;
     targetRpe = isDeload ? 6.5 : exDef.isCompound ? 9.0 : 8.5;
     if (exDef.isCompound) {
       customCue =
@@ -421,19 +420,16 @@ export function buildExercisePrescription(params: {
     }
   } else if (userGoal === 'muscle') {
     targetReps = exDef.isCompound ? '8 - 10' : '10 - 12';
-    targetSets = isDeload ? 2 : userExp === 'advanced' ? 4 : 3;
     targetRpe = isDeload ? 6.5 : 8.0;
     customCue =
       'Hypertrophy focus: 3-second eccentric stretch. Squeeze peak contraction, continuous muscle tension.';
   } else if (userGoal === 'fitness') {
     targetReps = '12 - 15';
-    targetSets = isDeload ? 2 : 3;
     targetRpe = isDeload ? 6.0 : 7.5;
     customCue =
       'Endurance & stamina focus: Smooth continuous cadence, 45-60s rest between sets.';
   } else if (userGoal === 'recomp') {
     targetReps = exDef.isCompound ? '6 - 8' : '12 - 15';
-    targetSets = isDeload ? 2 : userExp === 'beginner' ? 3 : 4;
     targetRpe = isDeload ? 6.5 : 8.5;
     customCue =
       'Recomp focus: Heavy compound foundation paired with high-lactate hypertrophy finisher.';
