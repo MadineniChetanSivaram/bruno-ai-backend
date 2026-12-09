@@ -1,41 +1,29 @@
 import { GoogleGenAI, type GoogleGenAIInteraction } from '@google/genai';
-import { and, asc, desc, eq, ilike, isNull, or } from 'drizzle-orm';
 import { env } from '../../config/env.js';
 import { db, pool } from '../../db/connection.js';
-import {
-  bmiLogs,
-  coachMessages,
-  constraints,
-  exercises,
-  routineExercises,
-  routines,
-  sessionSets,
-  users,
-  workoutSessions,
-} from '../../db/schema.js';
-import {
-  calculateStartingWeight,
-  isEquipmentAvailable,
-  isSafeFromInjuries,
-  parseUpperRepBound,
-  roundToPlateIncrement,
-} from '../../services/biomechanics.js';
+import { coachMessages } from '../../db/schema.js';
 import { computeStreakDays } from '../analytics/analytics.routes.js';
 import {
-  getActiveProgramForUser,
   getUserActiveGymAndConstraints,
   hydrateProgram,
   type ProgramHydrated,
 } from '../programs/programs.service.js';
+import {
+  COACH_TOOLS,
+  type CoachExecutionContext,
+  type CoachSyncFlags,
+  computeBmiCategory,
+  executeCoachTool,
+} from './coach.tools.js';
 
 export type CoachCategory = 'swap' | 'overload' | 'form' | 'recovery' | 'general';
 
 export const COACH_MODEL = 'gemini-3.5-flash-lite';
 const COACH_GENERATION_CONFIG = {
   thinking_level: 'minimal' as const,
-  max_output_tokens: 220,
+  max_output_tokens: 700,
 };
-const COACH_CALL_TIMEOUT_MS = 20_000;
+const COACH_CALL_TIMEOUT_MS = 22_000;
 
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -68,6 +56,7 @@ export function classifyQuery(q: string): CoachCategory {
     lower.includes('heavy') ||
     lower.includes('progression') ||
     lower.includes('increase') ||
+    lower.includes('bmi') ||
     /\bpr(s)?\b/.test(lower)
   ) {
     return 'overload';
@@ -96,457 +85,40 @@ export function classifyQuery(q: string): CoachCategory {
   return 'general';
 }
 
-const VALID_JOINTS = new Set([
-  'lower_back',
-  'shoulder',
-  'knee',
-  'elbow',
-  'wrist',
-  'hip',
-  'neck',
-  'ankle',
-  'rotator_cuff',
-  'hamstring',
-]);
+function tryInlineBmiCalculation(query: string): string | null {
+  const q = query.toLowerCase();
+  if (!q.includes('bmi')) return null;
 
-const COACH_TOOLS = [
-  {
-    type: 'function' as const,
-    name: 'get_swap_alternatives',
-    description:
-      'Find up to 3 biomechanically matched, equipment-compatible, injury-safe exercise alternatives for a prescribed exercise in the user active workout routine.',
-    parameters: {
-      type: 'object',
-      properties: {
-        exerciseName: {
-          type: 'string',
-          description: 'Name (or partial name) of the exercise to replace.',
-        },
-      },
-      required: ['exerciseName'],
-    },
-  },
-  {
-    type: 'function' as const,
-    name: 'swap_routine_exercise',
-    description:
-      'Replace an exercise in the user workout routine with an injury-safe, gym-compatible alternative when the user asks to swap or replace an exercise.',
-    parameters: {
-      type: 'object',
-      properties: {
-        currentExerciseName: {
-          type: 'string',
-          description: 'Current exercise name in the routine to replace.',
-        },
-        newExerciseName: {
-          type: 'string',
-          description:
-            'Optional desired replacement exercise name or keyword (e.g. "dumbbell press"). If omitted, picks the best safe match.',
-        },
-        applyToProgram: {
-          type: 'boolean',
-          description: 'Apply swap across the full program block (default true).',
-        },
-      },
-      required: ['currentExerciseName'],
-    },
-  },
-  {
-    type: 'function' as const,
-    name: 'add_exercise_to_routine',
-    description:
-      'Add an exercise from the catalog to the user active or next workout routine when asked to add an exercise.',
-    parameters: {
-      type: 'object',
-      properties: {
-        exerciseQuery: {
-          type: 'string',
-          description: 'Name or keyword of the exercise to add (e.g. "face pull", "cable fly").',
-        },
-        targetSets: {
-          type: 'integer',
-          description: 'Number of sets (default 3).',
-        },
-        targetReps: {
-          type: 'string',
-          description: 'Rep range string (e.g. "10 - 12").',
-        },
-      },
-      required: ['exerciseQuery'],
-    },
-  },
-  {
-    type: 'function' as const,
-    name: 'get_overload_recommendations',
-    description:
-      'Inspect recent logged sets and prescribe exact next-session weight/rep targets for the current routine.',
-    parameters: {
-      type: 'object',
-      properties: {},
-    },
-  },
-  {
-    type: 'function' as const,
-    name: 'update_joint_constraint',
-    description:
-      'Add or remove a joint protection rule when the user reports joint pain or recovery.',
-    parameters: {
-      type: 'object',
-      properties: {
-        jointArea: {
-          type: 'string',
-          enum: Array.from(VALID_JOINTS),
-          description: 'Joint area to protect or clear.',
-        },
-        action: {
-          type: 'string',
-          enum: ['add', 'remove'],
-          description: 'Whether to add or remove protection.',
-        },
-      },
-      required: ['jointArea', 'action'],
-    },
-  },
-];
+  const weightKgMatch = q.match(/(\d+(?:\.\d+)?)\s*(?:kg|kgs|kilograms?)/i);
+  const weightLbsMatch = q.match(/(\d+(?:\.\d+)?)\s*(?:lb|lbs|pounds?)/i);
+  const heightCmMatch = q.match(/(\d+(?:\.\d+)?)\s*(?:cm|cms|centimeters?)/i);
+  const heightMMatch = q.match(/(\d+(?:\.\d+)?)\s*(?:m|meters?)\b/i);
+  const ftInMatch = q.match(/(\d)\s*(?:'|ft|feet)\s*(\d{1,2})?/i);
 
-interface CoachExecutionContext {
-  userId: string;
-  activeSessionId?: string | null;
-  activeProgram: ProgramHydrated | null;
-  activeProgramLoaded: boolean;
-  targetRoutineId: string | null;
-  actionsTaken: string[];
-  programMutated: boolean;
-}
+  let weightKg = weightKgMatch
+    ? parseFloat(weightKgMatch[1])
+    : weightLbsMatch
+      ? Number((parseFloat(weightLbsMatch[1]) / 2.20462).toFixed(1))
+      : null;
 
-async function executeCoachTool(
-  toolName: string,
-  args: Record<string, unknown>,
-  ctx: CoachExecutionContext,
-): Promise<Record<string, unknown>> {
-  const { gym, activeJoints } = await getUserActiveGymAndConstraints(ctx.userId);
+  let heightCm = heightCmMatch
+    ? parseFloat(heightCmMatch[1])
+    : heightMMatch && parseFloat(heightMMatch[1]) < 2.6
+      ? Number((parseFloat(heightMMatch[1]) * 100).toFixed(1))
+      : ftInMatch
+        ? Number(((parseInt(ftInMatch[1], 10) * 12 + (ftInMatch[2] ? parseInt(ftInMatch[2], 10) : 0)) * 2.54).toFixed(1))
+        : null;
 
-  const resolveRoutine = async () => {
-    if (!ctx.activeProgramLoaded) {
-      ctx.activeProgram = await getActiveProgramForUser(ctx.userId);
-      ctx.activeProgramLoaded = true;
-    }
-    if (!ctx.activeProgram) return null;
-    if (ctx.targetRoutineId) {
-      const explicit = ctx.activeProgram.sessions.find((s) => s.id === ctx.targetRoutineId);
-      if (explicit) return explicit;
-    }
-    return (
-      ctx.activeProgram.sessions.find((s) => !s.isCompleted) ||
-      ctx.activeProgram.sessions[0] ||
-      null
-    );
-  };
+  if (!weightKg || !heightCm || weightKg <= 20 || heightCm <= 80) return null;
 
-  if (toolName === 'get_swap_alternatives') {
-    const query = String(args.exerciseName || '').toLowerCase().trim();
-    const routine = await resolveRoutine();
-    if (!routine) return { error: 'No active workout routine found.' };
+  const hM = heightCm / 100;
+  const bmi = Number((weightKg / (hM * hM)).toFixed(1));
+  const category = computeBmiCategory(bmi);
+  const minHealthy = Number((18.5 * hM * hM).toFixed(1));
+  const maxHealthy = Number((24.9 * hM * hM).toFixed(1));
+  const proteinG = Math.round(weightKg * 1.9);
 
-    const target =
-      routine.exercises.find((e) => e.name.toLowerCase().includes(query)) ||
-      routine.exercises[0];
-    if (!target) return { error: 'No matching exercise found in the current routine.' };
-
-    const allEx = await db
-      .select()
-      .from(exercises)
-      .where(or(isNull(exercises.userId), eq(exercises.userId, ctx.userId)));
-
-    const eligible = allEx.filter(
-      (e) =>
-        e.id !== target.exerciseId &&
-        isEquipmentAvailable(e.requiredEquipment, gym) &&
-        isSafeFromInjuries(e.contraindicatedInjuries, activeJoints),
-    );
-
-    const exact = eligible.filter(
-      (e) =>
-        e.primaryMuscleGroup === target.primaryMuscle &&
-        e.movementPattern === target.movementPattern,
-    );
-    const muscle = eligible.filter(
-      (e) =>
-        e.primaryMuscleGroup === target.primaryMuscle &&
-        !exact.some((x) => x.id === e.id),
-    );
-    const alts = [...exact, ...muscle].slice(0, 3);
-
-    return {
-      replacing: target.name,
-      gymProfile: gym.name,
-      activeJointProtection: activeJoints,
-      alternatives: alts.map((a) => ({
-        id: a.id,
-        name: a.name,
-        equipment: a.requiredEquipment,
-        primaryMuscle: a.primaryMuscleGroup,
-      })),
-    };
-  }
-
-  if (toolName === 'swap_routine_exercise') {
-    const currQuery = String(args.currentExerciseName || '').toLowerCase().trim();
-    const newQuery = String(args.newExerciseName || '').toLowerCase().trim();
-    const applyToProgram = args.applyToProgram !== false;
-
-    const routine = await resolveRoutine();
-    if (!routine) return { error: 'No active routine found to swap.' };
-
-    const target = routine.exercises.find(
-      (e) => e.name.toLowerCase().includes(currQuery) || currQuery.includes(e.name.toLowerCase()),
-    );
-    if (!target) {
-      return {
-        error: `Could not find "${args.currentExerciseName}" in ${routine.splitName}. Exercises in routine: ${routine.exercises.map((e) => e.name).join(', ')}`,
-      };
-    }
-
-    const allEx = await db
-      .select()
-      .from(exercises)
-      .where(or(isNull(exercises.userId), eq(exercises.userId, ctx.userId)));
-
-    const eligible = allEx.filter(
-      (e) =>
-        e.id !== target.exerciseId &&
-        isEquipmentAvailable(e.requiredEquipment, gym) &&
-        isSafeFromInjuries(e.contraindicatedInjuries, activeJoints),
-    );
-
-    let chosen = newQuery
-      ? eligible.find((e) => e.name.toLowerCase().includes(newQuery))
-      : undefined;
-
-    if (!chosen) {
-      chosen =
-        eligible.find(
-          (e) =>
-            e.primaryMuscleGroup === target.primaryMuscle &&
-            e.movementPattern === target.movementPattern,
-        ) || eligible.find((e) => e.primaryMuscleGroup === target.primaryMuscle);
-    }
-
-    if (!chosen) {
-      return { error: 'No gym-compatible, injury-safe replacement found.' };
-    }
-
-    if (applyToProgram && ctx.activeProgram) {
-      await db
-        .update(routineExercises)
-        .set({
-          exerciseId: chosen.id,
-          cueNote: chosen.cueNote,
-          updatedAt: new Date(),
-        })
-        .where(
-          and(
-            eq(routineExercises.userId, ctx.userId),
-            eq(routineExercises.exerciseId, target.exerciseId),
-          ),
-        );
-    } else {
-      await db
-        .update(routineExercises)
-        .set({
-          exerciseId: chosen.id,
-          cueNote: chosen.cueNote,
-          updatedAt: new Date(),
-        })
-        .where(eq(routineExercises.id, target.id));
-    }
-
-    ctx.programMutated = true;
-    ctx.actionsTaken.push(`Swapped ${target.name} → ${chosen.name}`);
-
-    return {
-      success: true,
-      swappedFrom: target.name,
-      swappedTo: chosen.name,
-      equipment: chosen.requiredEquipment,
-      appliedToProgram: applyToProgram,
-    };
-  }
-
-  if (toolName === 'add_exercise_to_routine') {
-    const query = String(args.exerciseQuery || '').trim();
-    const routine = await resolveRoutine();
-    if (!routine) return { error: 'No active routine found.' };
-
-    const matches = await db
-      .select()
-      .from(exercises)
-      .where(
-        and(
-          or(isNull(exercises.userId), eq(exercises.userId, ctx.userId)),
-          ilike(exercises.name, `%${query}%`),
-        ),
-      )
-      .limit(10);
-
-    const safeMatch =
-      matches.find(
-        (m) =>
-          isEquipmentAvailable(m.requiredEquipment, gym) &&
-          isSafeFromInjuries(m.contraindicatedInjuries, activeJoints),
-      ) || matches[0];
-
-    if (!safeMatch) {
-      return { error: `No exercise matching "${query}" was found in the catalog.` };
-    }
-
-    const [userRow] = await db
-      .select()
-      .from(users)
-      .where(eq(users.id, ctx.userId))
-      .limit(1);
-
-    const startWeight = calculateStartingWeight(
-      safeMatch,
-      gym,
-      userRow?.goal || 'strength',
-      userRow?.experienceLevel || 'intermediate',
-    );
-    const sets = Number(args.targetSets) > 0 ? Number(args.targetSets) : safeMatch.defaultSets;
-    const reps =
-      typeof args.targetReps === 'string' && args.targetReps.trim()
-        ? args.targetReps.trim()
-        : `${safeMatch.defaultRepsMin} - ${safeMatch.defaultRepsMax}`;
-
-    await db.insert(routineExercises).values({
-      routineId: routine.id,
-      exerciseId: safeMatch.id,
-      userId: ctx.userId,
-      sortOrder: routine.exercises.length,
-      targetSets: sets,
-      targetReps: reps,
-      targetWeightKg: startWeight,
-      targetRpe: safeMatch.defaultRpe,
-      cueNote: safeMatch.cueNote,
-      isCompleted: false,
-    });
-
-    ctx.programMutated = true;
-    ctx.actionsTaken.push(`Added ${safeMatch.name} (${sets} × ${reps})`);
-
-    return {
-      success: true,
-      addedExercise: safeMatch.name,
-      routineName: routine.splitName,
-      sets,
-      reps,
-      startingWeightKg: startWeight,
-    };
-  }
-
-  if (toolName === 'get_overload_recommendations') {
-    const routine = await resolveRoutine();
-    if (!routine) return { error: 'No active routine found.' };
-
-    const recommendations = [];
-    for (const rx of routine.exercises) {
-      const recentSets = await db
-        .select({ set: sessionSets })
-        .from(sessionSets)
-        .innerJoin(workoutSessions, eq(sessionSets.sessionId, workoutSessions.id))
-        .where(
-          and(
-            eq(workoutSessions.userId, ctx.userId),
-            eq(sessionSets.exerciseId, rx.exerciseId),
-          ),
-        )
-        .orderBy(desc(sessionSets.completedAt))
-        .limit(5);
-
-      const upperRep = parseUpperRepBound(rx.targetReps);
-      const bump =
-        rx.primaryMuscle === 'quads' || rx.primaryMuscle === 'hamstrings' ? 5 : 2.5;
-
-      if (recentSets.length === 0) {
-        recommendations.push({
-          exercise: rx.name,
-          currentTargetKg: rx.targetWeightKg,
-          recommendedKg: rx.targetWeightKg,
-          note: `No logged sets yet — start at ${rx.targetWeightKg} kg for ${rx.targetReps} reps.`,
-        });
-      } else {
-        const avgReps =
-          recentSets.reduce((s, r) => s + r.set.reps, 0) / recentSets.length;
-        const avgRpe =
-          recentSets.reduce((s, r) => s + (r.set.rpe ?? 8), 0) / recentSets.length;
-        const maxWeight = Math.max(...recentSets.map((r) => r.set.weightKg));
-        const readyToIncrease = avgReps >= upperRep && avgRpe <= 8.5;
-        const recWeight = readyToIncrease
-          ? roundToPlateIncrement(maxWeight + bump)
-          : rx.targetWeightKg;
-
-        recommendations.push({
-          exercise: rx.name,
-          currentTargetKg: rx.targetWeightKg,
-          recommendedKg: recWeight,
-          note: readyToIncrease
-            ? `Ready for +${bump} kg (hit ${avgReps.toFixed(1)} avg reps at RPE ${avgRpe.toFixed(1)}).`
-            : `Hold ${rx.targetWeightKg} kg and build toward ${upperRep} clean reps.`,
-        });
-      }
-    }
-
-    return { routine: routine.splitName, recommendations };
-  }
-
-  if (toolName === 'update_joint_constraint') {
-    const jointArea = String(args.jointArea || '').toLowerCase();
-    const action = String(args.action || 'add');
-    if (!VALID_JOINTS.has(jointArea)) {
-      return { error: `Unsupported joint area "${jointArea}".` };
-    }
-
-    if (action === 'add') {
-      const [existing] = await db
-        .select()
-        .from(constraints)
-        .where(
-          and(
-            eq(constraints.userId, ctx.userId),
-            eq(constraints.jointArea, jointArea),
-            isNull(constraints.deletedAt),
-          ),
-        )
-        .limit(1);
-
-      if (!existing) {
-        await db.insert(constraints).values({
-          userId: ctx.userId,
-          jointArea,
-          restrictionType: 'pain',
-          notes: 'Added via Coach Bruno AI chat',
-          isActive: true,
-        });
-      } else {
-        await db
-          .update(constraints)
-          .set({ isActive: true, updatedAt: new Date() })
-          .where(eq(constraints.id, existing.id));
-      }
-      ctx.actionsTaken.push(`Protected ${jointArea}`);
-      return { success: true, protectedJoint: jointArea };
-    }
-
-    await db
-      .update(constraints)
-      .set({ isActive: false, deletedAt: new Date(), updatedAt: new Date() })
-      .where(and(eq(constraints.userId, ctx.userId), eq(constraints.jointArea, jointArea)));
-
-    ctx.actionsTaken.push(`Cleared ${jointArea} restriction`);
-    return { success: true, clearedJoint: jointArea };
-  }
-
-  return { error: `Unknown tool "${toolName}".` };
+  return `BMI Calculation (${weightKg} kg, ${heightCm} cm):\n\n• BMI: ${bmi} (${category})\n• Healthy Weight Range: ${minHealthy}–${maxHealthy} kg\n• Suggested Daily Protein: ~${proteinG}g/day`;
 }
 
 function buildFallbackReply(params: {
@@ -592,6 +164,9 @@ function buildFallbackReply(params: {
     todayExercises,
   } = params;
 
+  const inlineBmi = tryInlineBmiCalculation(query);
+  if (inlineBmi) return inlineBmi;
+
   const firstName = name.split(' ')[0] || 'Champ';
   const q = query.toLowerCase();
   const formatWt = (kg: number) =>
@@ -616,11 +191,11 @@ function buildFallbackReply(params: {
     const targetLine = topEx
       ? `• Next Priority (${topEx.name}): Current ${formatWt(topEx.targetWeightKg)} (${topEx.targetSets}×${topEx.targetReps}) → aim to hit top reps cleanly at RPE ≤ 8.5 before bumping load.\n`
       : '';
-    return `Progression check for ${firstName} (${completedWorkouts} sessions, ${formatWt(totalVolumeKg)} total tonnage):\n\n${targetLine}• Upper Compounds: +${incUpper} when reps hit ceiling cleanly.\n• Lower Compounds: +${incLower} when bar speed stays crisp.\n• Readiness: ${readinessScore}/100.`;
+    return `Weight & Progression check for ${firstName} (${completedWorkouts} sessions, ${formatWt(totalVolumeKg)} total tonnage):\n\n${targetLine}• Upper Compounds: +${incUpper} when reps hit ceiling cleanly.\n• Lower Compounds: +${incLower} when bar speed stays crisp.\n• Readiness: ${readinessScore}/100.`;
   }
 
   if (category === 'form') {
-    return `Key biomechanics cues for your ${goal} (${experienceLevel}) block:\n\n• Brace 360° into your diaphragm before every heavy rep.\n• Keep shoulders packed down and back on presses and pulls.\n• Control the lowering phase for 2 full seconds instead of bouncing out of the bottom.\n\n${injuryNote}`;
+    return `Key biomechanics cues for your ${goal} (${experienceLevel}) block:\n\n• Brace 360° into your diaphragm before every heavy rep.\n• Pack your lats down and back to keep shoulders stable.\n• Control the lowering phase for 2 full seconds instead of bouncing out of the bottom.\n\n${injuryNote}`;
   }
 
   if (category === 'recovery') {
@@ -639,7 +214,7 @@ function buildFallbackReply(params: {
     );
   } else {
     metricParts.push(
-      '• Body Metrics: Log your weight & height in Profile → BMI Calculator so I can calibrate protein and calorie targets.',
+      '• Body Metrics: Give me your weight and height (e.g. "Calculate my BMI for 75kg 175cm") and I can log it and calibrate your targets.',
     );
   }
 
@@ -672,8 +247,8 @@ function buildFallbackReply(params: {
 
   return `Hey ${firstName}! Here's your snapshot (${experienceLevel} • ${goal}, ${daysPerWeek}d/wk in ${gymName}):\n\n${metricParts[0]}\n• Progress: ${completedWorkouts} sessions (${streakDays}-day streak), ${readinessScore}/100 readiness.\n${
     todayExercises.length > 0
-      ? `• Up Next: ${todayExercises.slice(0, 3).map((e) => e.name).join(', ')}. Ask me for best suggestions, swaps, weight increases, or recovery!`
-      : 'Ask me for best suggestions based on your metrics, exercise swaps, weight targets, or recovery!'
+      ? `• Up Next: ${todayExercises.slice(0, 3).map((e) => e.name).join(', ')}. Ask me to change your plan, calculate/log BMI, analyze weights, update diet, or swap exercises!`
+      : 'Ask me to change your plan, calculate/log BMI, analyze weights, update diet, or adjust your schedule!'
   }`;
 }
 
@@ -706,6 +281,8 @@ export async function runCoachChatTurn(params: {
       session_duration_minutes: number | null;
       weight_kg: number | null;
       height_cm: number | null;
+      weekly_schedule: Record<string, string> | null;
+      sound_enabled: boolean | null;
     } | null;
     gym_row: {
       name: string;
@@ -717,19 +294,31 @@ export async function runCoachChatTurn(params: {
       has_smith_machine: boolean;
       has_pullup_bar: boolean;
     } | null;
+    gyms_list: Array<{ name: string; environmentType: string; isDefault: boolean }>;
     active_joints: string[];
-    latest_bmi: {
+    bmi_history: Array<{
       bmi: number;
       category: string;
       weight_kg: number;
       height_cm: number;
-    } | null;
+      logged_at: string;
+    }>;
     diet_plan: {
       diet_type: string;
+      meals_per_day: number;
+      allergies: string;
       daily_calories: number;
       protein_target_g: number;
       carbs_target_g: number;
       fats_target_g: number;
+    } | null;
+    notif_settings: {
+      push_enabled: boolean;
+      workout_reminders: boolean;
+      diet_reminders: boolean;
+      coach_updates: boolean;
+      reminder_hour: number;
+      reminder_minute: number;
     } | null;
     completed_sessions: Array<{
       split_name: string;
@@ -744,6 +333,12 @@ export async function runCoachChatTurn(params: {
       message: string;
       interaction_id: string | null;
     }>;
+    active_program_meta: {
+      name: string;
+      split_type: string;
+      current_week: number;
+      total_weeks: number;
+    } | null;
     target_routine: {
       id: string;
       split_name: string;
@@ -758,7 +353,7 @@ export async function runCoachChatTurn(params: {
   }>(
     `WITH
       u AS (
-        SELECT name, goal, experience_level, unit, days_per_week, session_duration_minutes, weight_kg, height_cm
+        SELECT name, goal, experience_level, unit, days_per_week, session_duration_minutes, weight_kg, height_cm, weekly_schedule, sound_enabled
         FROM users WHERE id = $1 LIMIT 1
       ),
       g AS (
@@ -768,21 +363,33 @@ export async function runCoachChatTurn(params: {
         ORDER BY is_default DESC, created_at DESC
         LIMIT 1
       ),
+      gl AS (
+        SELECT name, environment_type AS "environmentType", is_default AS "isDefault"
+        FROM gym_profiles
+        WHERE user_id = $1 AND deleted_at IS NULL
+        ORDER BY is_default DESC, created_at DESC
+      ),
       c AS (
         SELECT COALESCE(json_agg(DISTINCT joint_area), '[]'::json) AS joints
         FROM constraints
         WHERE user_id = $1 AND is_active = true AND deleted_at IS NULL
       ),
-      b AS (
-        SELECT bmi, category, weight_kg, height_cm
+      bh AS (
+        SELECT bmi, category, weight_kg, height_cm, logged_at
         FROM bmi_logs
         WHERE user_id = $1
         ORDER BY logged_at DESC
-        LIMIT 1
+        LIMIT 5
       ),
       dp AS (
-        SELECT diet_type, daily_calories, protein_target_g, carbs_target_g, fats_target_g
+        SELECT diet_type, meals_per_day, allergies, daily_calories, protein_target_g, carbs_target_g, fats_target_g
         FROM diet_plans
+        WHERE user_id = $1
+        LIMIT 1
+      ),
+      ns AS (
+        SELECT push_enabled, workout_reminders, diet_reminders, coach_updates, reminder_hour, reminder_minute
+        FROM notification_settings
         WHERE user_id = $1
         LIMIT 1
       ),
@@ -804,7 +411,7 @@ export async function runCoachChatTurn(params: {
         LIMIT 12
       ),
       ap AS (
-        SELECT id
+        SELECT id, name, split_type, current_week, total_weeks
         FROM programs
         WHERE user_id = $1 AND is_active = true AND deleted_at IS NULL
         ORDER BY created_at DESC
@@ -842,11 +449,14 @@ export async function runCoachChatTurn(params: {
     SELECT
       (SELECT row_to_json(u) FROM u) AS user_row,
       (SELECT row_to_json(g) FROM g) AS gym_row,
+      (SELECT COALESCE(json_agg(gl), '[]'::json) FROM gl) AS gyms_list,
       (SELECT joints FROM c) AS active_joints,
-      (SELECT row_to_json(b) FROM b) AS latest_bmi,
+      (SELECT COALESCE(json_agg(bh), '[]'::json) FROM bh) AS bmi_history,
       (SELECT row_to_json(dp) FROM dp) AS diet_plan,
+      (SELECT row_to_json(ns) FROM ns) AS notif_settings,
       (SELECT COALESCE(json_agg(ws), '[]'::json) FROM ws) AS completed_sessions,
       (SELECT COALESCE(json_agg(cm), '[]'::json) FROM cm) AS recent_history,
+      (SELECT row_to_json(ap) FROM ap) AS active_program_meta,
       (SELECT CASE WHEN tr.id IS NULL THEN NULL ELSE json_build_object('id', tr.id, 'split_name', tr.split_name, 'exercises', trex.items) END FROM tr, trex) AS target_routine`,
     [params.userId, requestedSessionId, chatSessionId],
   );
@@ -911,8 +521,11 @@ export async function runCoachChatTurn(params: {
       .find((m) => m.sender === 'bruno' && m.interaction_id)?.interaction_id || undefined;
 
   const targetRoutine = row?.target_routine || null;
-  const latestBmi = row?.latest_bmi || null;
+  const bmiHistory = row?.bmi_history || [];
+  const latestBmi = bmiHistory[0] || null;
   const dietPlan = row?.diet_plan || null;
+  const notifSettings = row?.notif_settings || null;
+  const activeProgMeta = row?.active_program_meta || null;
 
   const todayExercisesText = targetRoutine
     ? targetRoutine.exercises
@@ -940,23 +553,49 @@ export async function runCoachChatTurn(params: {
   const daysPerWeek = userRow?.days_per_week ?? 4;
   const sessionDuration = userRow?.session_duration_minutes ?? 45;
 
+  const dayNames = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+  const scheduleSummary = userRow?.weekly_schedule
+    ? dayNames
+        .map((d, idx) => `${d}=${userRow.weekly_schedule?.[String(idx)] || 'rest'}`)
+        .join(', ')
+    : 'Default schedule';
+
   const systemInstruction = [
-    'You are Coach Bruno, a concise, encouraging, biomechanics-savvy AI strength & hypertrophy coach inside the Bruno AI Gym Buddy mobile app.',
+    'You are Coach Bruno, the full-control AI strength coach, nutritionist, and fitness assistant inside the Bruno AI Gym Buddy mobile app.',
     `Athlete Profile: Name=${userRow?.name || 'Athlete'}, Goal=${userGoal}, Experience=${userExp}, Unit=${userUnit}, DaysPerWeek=${daysPerWeek}, SessionDuration=${sessionDuration}min.`,
+    `Weekly Schedule (Mon-Sun): ${scheduleSummary}.`,
+    activeProgMeta
+      ? `Active Program: "${activeProgMeta.name}" (${activeProgMeta.split_type}, Week ${activeProgMeta.current_week}/${activeProgMeta.total_weeks}).`
+      : 'Active Program: None yet.',
     latestBmi
-      ? `Latest Body Metrics: BMI=${latestBmi.bmi} (${latestBmi.category}), Weight=${latestBmi.weight_kg}kg, Height=${latestBmi.height_cm}cm.`
-      : 'Body Metrics: Not logged yet.',
+      ? `Latest Body Metrics: BMI=${latestBmi.bmi} (${latestBmi.category}), Weight=${latestBmi.weight_kg}kg, Height=${latestBmi.height_cm}cm (${bmiHistory.length} BMI log entries).`
+      : `Body Metrics: weight=${userRow?.weight_kg ?? 'unset'}kg, height=${userRow?.height_cm ?? 'unset'}cm (No BMI logs yet).`,
     dietPlan
-      ? `Diet Plan: type=${dietPlan.diet_type}, targets=${dietPlan.daily_calories}kcal, ${dietPlan.protein_target_g}g protein, ${dietPlan.carbs_target_g}g carbs, ${dietPlan.fats_target_g}g fats.`
+      ? `Diet Plan: type=${dietPlan.diet_type}, meals=${dietPlan.meals_per_day}/day, allergies="${dietPlan.allergies || 'none'}", targets=${dietPlan.daily_calories}kcal, ${dietPlan.protein_target_g}g protein, ${dietPlan.carbs_target_g}g carbs, ${dietPlan.fats_target_g}g fats.`
       : 'Diet Plan: Not customized yet.',
-    `Active Gym: ${gym.name} (${gym.environmentType}), maxDumbbell=${gym.maxDumbbellWeightKg ?? 25}kg, barbell=${gym.hasBarbell}, squatRack=${gym.hasSquatRack}, cables=${gym.hasCableStack}, smith=${gym.hasSmithMachine}, pullupBar=${gym.hasPullupBar}.`,
+    `Active Gym: ${gym.name} (${gym.environmentType}), maxDumbbell=${gym.maxDumbbellWeightKg ?? 25}kg, barbell=${gym.hasBarbell}, squatRack=${gym.hasSquatRack}, cables=${gym.hasCableStack}, smith=${gym.hasSmithMachine}, pullupBar=${gym.hasPullupBar}. Available Gyms: ${(row?.gyms_list || []).map((g) => `${g.name}${g.isDefault ? ' [active]' : ''}`).join(', ') || gym.name}.`,
     `Active Joint Constraints (MUST RESPECT): ${activeJoints.length > 0 ? activeJoints.join(', ') : 'None'}.`,
+    notifSettings
+      ? `Notifications: push=${notifSettings.push_enabled}, workoutReminders=${notifSettings.workout_reminders}, dietReminders=${notifSettings.diet_reminders}, reminderTime=${String(notifSettings.reminder_hour).padStart(2, '0')}:${String(notifSettings.reminder_minute).padStart(2, '0')}.`
+      : 'Notifications: Default settings.',
     `Analytics Summary: ${completedWorkoutsCount} workouts completed, ${totalVolumeKg} kg total volume, ${currentStreakDays}-day streak, recovery readiness=${readinessScore}/100 (deloadNeeded=${isDeloadNeeded}).`,
     `Recent Workouts: ${recentWorkoutsText}.`,
     `Current/Next Routine (${targetRoutine?.split_name || 'N/A'}): ${todayExercisesText}.`,
-    'You have live tools to inspect swap alternatives, actually swap exercises in the routine, add exercises from the catalog, fetch overload recommendations, and update joint injury constraints. Call them whenever the user asks to swap, add, protect a joint, or check exact weight progression.',
-    'Match reply length to the message. For greetings or short check-ins (e.g. hi, good morning, thanks), reply naturally in 1-2 short sentences (under 20 words) without dumping stats or today’s routine unless asked. For quick questions, keep it under 55 words (no hype intro or outro). Even for lists or suggestions, stay under 90 words. Always match the user unit preference (kg or lbs). Use clean "• " bullets instead of "*" or "-", and never output raw Markdown asterisks (** or *), backticks, or # headings.',
+    'YOU HAVE FULL ACCESS TO THE APP VIA TOOLS: You can inspect the program (get_program_overview), rebuild/change the entire workout plan/goal/split/days/duration (regenerate_workout_program), rearrange Mon-Sun days (update_weekly_schedule), swap/add/edit sets-reps-weight-RPE/remove exercises (swap_routine_exercise, add_exercise_to_routine, update_routine_exercise, remove_exercise_from_routine), calculate and log BMI + healthy ranges + calories (calculate_and_log_bmi), run deep bodyweight + lifting weight PR/volume analysis (get_weight_and_bmi_analysis, get_overload_recommendations), add/remove joint protections (update_joint_constraint), update or regenerate the diet plan (update_diet_plan), update user settings (update_user_profile), switch or modify gyms (manage_gym_profile), and manage/send notifications (manage_notifications).',
+    'Whenever the user asks to change, calculate, analyze, update, switch, swap, add, remove, or schedule ANYTHING in the app, execute the matching tool(s) immediately rather than giving generic manual instructions!',
+    'Formatting rules: Match reply depth to the request — short natural reply for greetings (<20 words); concise actionable summary (<85 words) for normal actions; detailed structured bullets (<160 words) for multi-metric BMI/weight analyses or full plan overviews. Always match the user unit preference (kg or lbs). Use clean "• " bullets instead of "*" or "-", and never output raw Markdown asterisks (** or *), backticks, or # headings.',
   ].join('\n');
+
+  const emptySyncFlags: CoachSyncFlags = {
+    programUpdated: false,
+    profileUpdated: false,
+    scheduleUpdated: false,
+    constraintsUpdated: false,
+    gymUpdated: false,
+    dietUpdated: false,
+    bmiUpdated: false,
+    notificationsUpdated: false,
+  };
 
   const execCtx: CoachExecutionContext = {
     userId: params.userId,
@@ -966,6 +605,7 @@ export async function runCoachChatTurn(params: {
     targetRoutineId: targetRoutine?.id ?? null,
     actionsTaken: [],
     programMutated: false,
+    syncFlags: { ...emptySyncFlags },
   };
 
   let aiReply: string | null = null;
@@ -1006,7 +646,6 @@ export async function runCoachChatTurn(params: {
           'Gemini interaction create',
         );
       } catch (err) {
-        // Retry cleanly without previous_interaction_id if interaction expired or store window lapsed
         if (prevInteractionId) {
           interaction = await withTimeout(
             ai.interactions.create({
@@ -1024,8 +663,8 @@ export async function runCoachChatTurn(params: {
         }
       }
 
-      // Function calling execution loop (up to 4 hops)
-      for (let hop = 0; hop < 4; hop++) {
+      // Multi-hop tool execution loop (up to 6 hops so compound requests like BMI + plan + diet succeed in 1 turn)
+      for (let hop = 0; hop < 6; hop++) {
         const callSteps = (interaction.steps || []).filter(
           (step) => step.type === 'function_call',
         );
@@ -1145,6 +784,7 @@ export async function runCoachChatTurn(params: {
     mode: aiPowered ? ('gemini_live' as const) : ('coach_rules' as const),
     model: aiPowered ? COACH_MODEL : 'rule-engine',
     actionsTaken: execCtx.actionsTaken,
+    syncFlags: execCtx.syncFlags,
     updatedProgram,
   };
 }

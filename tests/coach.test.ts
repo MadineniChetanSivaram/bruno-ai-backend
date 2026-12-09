@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { classifyQuery, COACH_MODEL } from '../src/modules/coach/coach.service.js';
+import { COACH_TOOLS, computeBmiCategory } from '../src/modules/coach/coach.tools.js';
 
 describe('coach service', () => {
   it('uses fast current Gemini 3.5 Flash-Lite model', () => {
@@ -9,8 +10,25 @@ describe('coach service', () => {
   it('classifies coaching queries accurately', () => {
     expect(classifyQuery('The bench is busy, swap my exercise')).toBe('swap');
     expect(classifyQuery('Should I increase weight on squats?')).toBe('overload');
+    expect(classifyQuery('Calculate my BMI for 75kg 175cm')).toBe('overload');
     expect(classifyQuery('Give me form cues to protect my shoulder')).toBe('form');
     expect(classifyQuery('I feel fatigued, do I need a deload?')).toBe('recovery');
     expect(classifyQuery('Hello Bruno!')).toBe('general');
+  });
+
+  it('exposes full-app tool definitions and computes BMI categories accurately', () => {
+    const toolNames = new Set(COACH_TOOLS.map((t) => t.name));
+    expect(toolNames.has('regenerate_workout_program')).toBe(true);
+    expect(toolNames.has('update_weekly_schedule')).toBe(true);
+    expect(toolNames.has('calculate_and_log_bmi')).toBe(true);
+    expect(toolNames.has('get_weight_and_bmi_analysis')).toBe(true);
+    expect(toolNames.has('update_diet_plan')).toBe(true);
+    expect(toolNames.has('manage_gym_profile')).toBe(true);
+    expect(toolNames.has('manage_notifications')).toBe(true);
+
+    expect(computeBmiCategory(17.9)).toBe('underweight');
+    expect(computeBmiCategory(22.4)).toBe('normal');
+    expect(computeBmiCategory(27.0)).toBe('overweight');
+    expect(computeBmiCategory(31.5)).toBe('obese');
   });
 });
