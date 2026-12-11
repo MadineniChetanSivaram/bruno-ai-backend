@@ -64,6 +64,7 @@ const CONSOLE_HTML = `<!doctype html>
         </div>
       </div>
       <div class="row-inline">
+        <span id="fcmBadge" class="pill hidden"></span>
         <span id="accountBadge" class="pill hidden"></span>
         <a href="/docs" target="_blank">API Swagger Docs</a>
         <button id="logoutBtn" class="btn btn-ghost hidden" onclick="logout()">Sign Out</button>
@@ -118,12 +119,23 @@ const CONSOLE_HTML = `<!doctype html>
               <button class="btn" onclick="savePrefs()">Save Preferences</button>
             </div>
           </div>
-          <p class="sub" style="margin-top: 8px;">Note: Match the signed-in email in Bruno App Profile &rarr; Settings. Instant killed-app Android push requires Firebase <code>google-services.json</code> + EAS <code>projectId</code>; otherwise messages sync automatically when the app opens or resumes.</p>
+          <p class="sub" style="margin-top: 8px;">Note: Match the signed-in email in Bruno App Profile &rarr; Account. Native Android FCM push wakes closed/killed APKs once <code>FIREBASE_SERVICE_ACCOUNT_JSON</code> is set on Render.</p>
           <div id="prefsStatus" class="status"></div>
         </div>
 
         <div class="card">
           <h2>Send Notification / Push</h2>
+          <div class="row">
+            <label>Target Audience</label>
+            <select id="msgAudience" onchange="onAudienceChange()">
+              <option value="self">My Account Only</option>
+              <option value="all">All Bruno Accounts & Devices (Broadcast)</option>
+            </select>
+          </div>
+          <div id="broadcastKeyRow" class="row hidden">
+            <label>Admin Broadcast Key (Optional if signed-in account is Admin)</label>
+            <input id="broadcastKey" type="password" placeholder="BROADCAST_SECRET set on Render" />
+          </div>
           <div class="row">
             <label>Title</label>
             <input id="msgTitle" placeholder="Time to Train: Upper Body Power" />
@@ -177,6 +189,8 @@ const CONSOLE_HTML = `<!doctype html>
 
   <script>
     const TOKEN_KEY = 'bruno_notif_console_jwt';
+    const BROADCAST_SECRET_KEY = 'bruno_notif_broadcast_key';
+    let currentUserRole = 'user';
     const getToken = () => localStorage.getItem(TOKEN_KEY) || '';
     const api = async (path, opts = {}) => {
       const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
@@ -194,6 +208,20 @@ const CONSOLE_HTML = `<!doctype html>
       el.className = 'status' + (isErr ? ' err' : '');
     }
 
+    function onAudienceChange() {
+      const audience = document.getElementById('msgAudience').value;
+      const row = document.getElementById('broadcastKeyRow');
+      if (audience === 'all' && currentUserRole !== 'admin') {
+        row.classList.remove('hidden');
+        const savedKey = localStorage.getItem(BROADCAST_SECRET_KEY) || '';
+        if (savedKey && !document.getElementById('broadcastKey').value) {
+          document.getElementById('broadcastKey').value = savedKey;
+        }
+      } else {
+        row.classList.add('hidden');
+      }
+    }
+
     async function login() {
       const email = document.getElementById('email').value.trim();
       const password = document.getElementById('password').value;
@@ -209,10 +237,12 @@ const CONSOLE_HTML = `<!doctype html>
 
     function logout() {
       localStorage.removeItem(TOKEN_KEY);
+      currentUserRole = 'user';
       document.getElementById('authCard').classList.remove('hidden');
       document.getElementById('consoleArea').classList.add('hidden');
       document.getElementById('logoutBtn').classList.add('hidden');
       document.getElementById('accountBadge').classList.add('hidden');
+      document.getElementById('fcmBadge').classList.add('hidden');
     }
 
     async function showConsole() {
@@ -220,11 +250,13 @@ const CONSOLE_HTML = `<!doctype html>
       document.getElementById('consoleArea').classList.remove('hidden');
       document.getElementById('logoutBtn').classList.remove('hidden');
       try {
-        const me = await api('/api/v1/auth/me');
+        const me = await api('/api/v1/users/me');
         if (me && me.email) {
+          currentUserRole = me.role || 'user';
           const b = document.getElementById('accountBadge');
-          b.textContent = me.email;
+          b.textContent = me.email + (currentUserRole === 'admin' ? ' (Admin)' : '');
           b.classList.remove('hidden');
+          onAudienceChange();
         }
       } catch (_) {}
       await loadInbox();
@@ -244,6 +276,11 @@ const CONSOLE_HTML = `<!doctype html>
           ? s.timezone
           : (Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC');
         document.getElementById('deviceBadge').textContent = (s.registeredDeviceCount || 0) + ' Push Devices';
+        const fcmBadge = document.getElementById('fcmBadge');
+        fcmBadge.textContent = s.fcmConfigured ? 'FCM Active' : 'FCM Not Configured';
+        fcmBadge.style.background = s.fcmConfigured ? 'rgba(16,185,129,.18)' : 'rgba(239,68,68,.18)';
+        fcmBadge.style.color = s.fcmConfigured ? '#6ee7b7' : '#fca5a5';
+        fcmBadge.classList.remove('hidden');
         document.getElementById('unreadSpan').textContent = String(res.unreadCount || 0);
 
         const list = document.getElementById('inboxList');
@@ -303,16 +340,43 @@ const CONSOLE_HTML = `<!doctype html>
     async function sendCustom() {
       const title = document.getElementById('msgTitle').value.trim();
       const body = document.getElementById('msgBody').value.trim();
+      const audience = document.getElementById('msgAudience').value;
       if (!title || !body) return setStatus('sendStatus', 'Enter title and message.', true);
+
+      const payload = {
+        title,
+        body,
+        type: document.getElementById('msgType').value,
+        screen: document.getElementById('msgScreen').value,
+      };
+
       try {
+        if (audience === 'all') {
+          const bKey = document.getElementById('broadcastKey').value.trim();
+          if (bKey) localStorage.setItem(BROADCAST_SECRET_KEY, bKey);
+          const headers = bKey ? { 'x-broadcast-key': bKey } : {};
+          const res = await api('/api/v1/notifications/broadcast', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(payload),
+          });
+          document.getElementById('msgTitle').value = '';
+          document.getElementById('msgBody').value = '';
+          const msg =
+            'Broadcast queued for ' + res.targetedUsers + ' account(s). ' +
+            (res.pushedDevices > 0
+              ? 'Delivered remote push to ' + res.pushedDevices + ' / ' + res.registeredDevices + ' device(s)!'
+              : res.registeredDevices > 0
+                ? '0 remote pushes delivered (' + (res.fcmConfigured ? 'devices rejected token' : 'set FIREBASE_SERVICE_ACCOUNT_JSON on Render') + ').'
+                : '0 push devices registered yet (users must install the Firebase APK).');
+          setStatus('sendStatus', msg, res.pushedDevices === 0);
+          await loadInbox();
+          return;
+        }
+
         const res = await api('/api/v1/notifications/send', {
           method: 'POST',
-          body: JSON.stringify({
-            title,
-            body,
-            type: document.getElementById('msgType').value,
-            screen: document.getElementById('msgScreen').value,
-          }),
+          body: JSON.stringify(payload),
         });
         document.getElementById('msgTitle').value = '';
         document.getElementById('msgBody').value = '';

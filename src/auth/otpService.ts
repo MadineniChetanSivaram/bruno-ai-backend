@@ -6,6 +6,7 @@ import { notificationSettings, passwordResetOtps, users } from '../db/schema.js'
 import { sha256Hex } from './jwt.js';
 import { hashPassword } from './password.js';
 import { revokeAllSessionsForUser } from './sessionService.js';
+import { isExpoPushToken, sendFcmMulticast } from '../modules/notifications/fcm.js';
 
 const MAX_OTP_ATTEMPTS = 5;
 const RESEND_URL = 'https://api.resend.com/emails';
@@ -95,35 +96,54 @@ async function sendEphemeralPushOtp(
     const tokens = Array.isArray(settings?.expoPushTokensJson)
       ? settings.expoPushTokensJson
       : [];
-    const validTokens = tokens
+    const allTokens = tokens
       .map((entry) => entry.token)
-      .filter((t) => typeof t === 'string' && t.startsWith('ExponentPushToken['));
+      .filter((t) => typeof t === 'string' && t.trim().length >= 20);
+    const expoTokens = allTokens.filter(isExpoPushToken);
+    const fcmTokens = allTokens.filter((t) => !isExpoPushToken(t));
 
-    if (!settings?.pushEnabled || validTokens.length === 0) {
+    if (!settings?.pushEnabled || allTokens.length === 0) {
       return false;
     }
 
-    const res = await fetch(EXPO_PUSH_URL, {
-      method: 'POST',
-      headers: {
-        Accept: 'application/json',
-        'Accept-encoding': 'gzip, deflate',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(
-        validTokens.map((to) => ({
-          to,
-          sound: 'default',
-          title: 'Bruno AI Password Reset Code',
-          body: `Your 6-digit reset OTP is ${otp}. Valid for ${expiryMinutes} minutes.`,
-          data: { type: 'password_reset_otp' },
-          priority: 'high',
-        })),
-      ),
-      signal: AbortSignal.timeout(5000),
-    });
+    let sentAny = false;
+    const otpTitle = 'Bruno AI Password Reset Code';
+    const otpBody = `Your 6-digit reset OTP is ${otp}. Valid for ${expiryMinutes} minutes.`;
 
-    return res.ok;
+    if (fcmTokens.length > 0) {
+      const fcmRes = await sendFcmMulticast(fcmTokens, {
+        title: otpTitle,
+        body: otpBody,
+        data: { type: 'password_reset_otp' },
+      });
+      if (fcmRes.sent) sentAny = true;
+    }
+
+    if (expoTokens.length > 0) {
+      const res = await fetch(EXPO_PUSH_URL, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Accept-encoding': 'gzip, deflate',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(
+          expoTokens.map((to) => ({
+            to,
+            sound: 'default',
+            title: otpTitle,
+            body: otpBody,
+            data: { type: 'password_reset_otp' },
+            priority: 'high',
+            channelId: 'bruno-default',
+          })),
+        ),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (res.ok) sentAny = true;
+    }
+
+    return sentAny;
   } catch {
     return false;
   }

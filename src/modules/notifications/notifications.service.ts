@@ -10,6 +10,11 @@ import {
   type ExpoPushTokenEntry,
   type NotificationType,
 } from '../../db/schema.js';
+import {
+  isExpoPushToken,
+  isFcmConfigured,
+  sendFcmMulticast,
+} from './fcm.js';
 
 const EXPO_PUSH_URL = 'https://exp.host/--/api/v2/push/send';
 
@@ -22,6 +27,7 @@ export interface NotificationSettingsDTO {
   reminderMinute: number;
   timezone: string;
   registeredDeviceCount: number;
+  fcmConfigured: boolean;
   updatedAt: string;
 }
 
@@ -58,6 +64,7 @@ function toSettingsDTO(
     reminderMinute: row.reminderMinute,
     timezone: row.timezone,
     registeredDeviceCount: tokens.length,
+    fcmConfigured: isFcmConfigured(),
     updatedAt: row.updatedAt.toISOString(),
   };
 }
@@ -228,99 +235,96 @@ async function dispatchExpoPush(
     data?: Record<string, unknown>;
   },
 ): Promise<ExpoDispatchResult> {
-  const validTokens = tokens
-    .map((t) => t.token)
-    .filter(
-      (t) =>
-        t.startsWith('ExponentPushToken[') || t.startsWith('ExpoPushToken['),
-    );
+  const allTokenStrings = tokens.map((t) => t.token).filter((t) => typeof t === 'string' && t.trim().length >= 20);
+  const expoTokens = allTokenStrings.filter(isExpoPushToken);
+  const fcmTokens = allTokenStrings.filter((t) => !isExpoPushToken(t));
 
-  if (validTokens.length === 0) {
+  if (expoTokens.length === 0 && fcmTokens.length === 0) {
     return {
       sent: false,
       deliveredCount: 0,
-      errorReason: 'no_valid_expo_tokens',
+      errorReason: 'no_valid_push_tokens',
     };
   }
 
-  try {
-    const messages = validTokens.map((to) => ({
-      to,
-      sound: 'default',
-      priority: 'high',
-      title: payload.title,
-      body: payload.body,
-      data: payload.data ?? {},
-      channelId: 'bruno-default',
-    }));
+  const invalidTokens = new Set<string>();
+  const errors: string[] = [];
+  let totalDelivered = 0;
 
-    const res = await fetch(EXPO_PUSH_URL, {
-      method: 'POST',
-      headers: {
-        Accept: 'application/json',
-        'Accept-encoding': 'gzip, deflate',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(messages),
-      signal: AbortSignal.timeout(5000),
-    });
-
-    if (!res.ok) {
-      return {
-        sent: false,
-        deliveredCount: 0,
-        errorReason: `expo_http_${res.status}`,
-      };
+  if (fcmTokens.length > 0) {
+    const fcmRes = await sendFcmMulticast(fcmTokens, payload);
+    totalDelivered += fcmRes.deliveredCount;
+    fcmRes.invalidTokens.forEach((t) => invalidTokens.add(t));
+    if (fcmRes.errorReason && fcmRes.deliveredCount === 0) {
+      errors.push(fcmRes.errorReason);
     }
-
-    const json = (await res.json()) as {
-      data?: Array<{
-        status?: string;
-        message?: string;
-        details?: { error?: string };
-      }>;
-    };
-
-    const invalidTokens = new Set<string>();
-    const ticketErrors: string[] = [];
-    let okCount = 0;
-
-    (json.data || []).forEach((ticket, idx) => {
-      if (ticket?.status === 'ok') {
-        okCount += 1;
-        return;
-      }
-      const errCode = ticket?.details?.error || ticket?.message || 'ticket_error';
-      ticketErrors.push(errCode);
-      if (errCode === 'DeviceNotRegistered' && validTokens[idx]) {
-        invalidTokens.add(validTokens[idx]);
-      }
-    });
-
-    if (invalidTokens.size > 0) {
-      const remaining = tokens.filter((t) => !invalidTokens.has(t.token));
-      await db
-        .update(notificationSettings)
-        .set({ expoPushTokensJson: remaining, updatedAt: new Date() })
-        .where(eq(notificationSettings.userId, userId))
-        .catch(() => {});
-    }
-
-    return {
-      sent: okCount > 0,
-      deliveredCount: okCount,
-      errorReason:
-        okCount > 0
-          ? null
-          : ticketErrors[0] || 'expo_ticket_rejected',
-    };
-  } catch (err) {
-    return {
-      sent: false,
-      deliveredCount: 0,
-      errorReason: err instanceof Error ? err.message : 'expo_network_error',
-    };
   }
+
+  if (expoTokens.length > 0) {
+    try {
+      const messages = expoTokens.map((to) => ({
+        to,
+        sound: 'default',
+        priority: 'high',
+        title: payload.title,
+        body: payload.body,
+        data: payload.data ?? {},
+        channelId: 'bruno-default',
+      }));
+
+      const res = await fetch(EXPO_PUSH_URL, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Accept-encoding': 'gzip, deflate',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(messages),
+        signal: AbortSignal.timeout(5000),
+      });
+
+      if (!res.ok) {
+        errors.push(`expo_http_${res.status}`);
+      } else {
+        const json = (await res.json()) as {
+          data?: Array<{
+            status?: string;
+            message?: string;
+            details?: { error?: string };
+          }>;
+        };
+
+        (json.data || []).forEach((ticket, idx) => {
+          if (ticket?.status === 'ok') {
+            totalDelivered += 1;
+            return;
+          }
+          const errCode = ticket?.details?.error || ticket?.message || 'ticket_error';
+          errors.push(errCode);
+          if (errCode === 'DeviceNotRegistered' && expoTokens[idx]) {
+            invalidTokens.add(expoTokens[idx]);
+          }
+        });
+      }
+    } catch (err) {
+      errors.push(err instanceof Error ? err.message : 'expo_network_error');
+    }
+  }
+
+  if (invalidTokens.size > 0) {
+    const remaining = tokens.filter((t) => !invalidTokens.has(t.token));
+    await db
+      .update(notificationSettings)
+      .set({ expoPushTokensJson: remaining, updatedAt: new Date() })
+      .where(eq(notificationSettings.userId, userId))
+      .catch(() => {});
+  }
+
+  return {
+    sent: totalDelivered > 0,
+    deliveredCount: totalDelivered,
+    errorReason: totalDelivered > 0 ? null : errors[0] || 'push_delivery_failed',
+  };
 }
 
 function isCategoryEnabled(
@@ -697,24 +701,42 @@ export async function broadcastNotification(params: {
   title: string;
   body: string;
   data?: Record<string, unknown>;
-}): Promise<{ targetedUsers: number; sentCount: number }> {
+}): Promise<{
+  targetedUsers: number;
+  sentCount: number;
+  registeredDevices: number;
+  pushedDevices: number;
+  fcmConfigured: boolean;
+}> {
   const activeUsers = await db
     .select({ id: users.id })
     .from(users)
     .where(isNull(users.deletedAt))
-    .limit(500);
+    .limit(5000);
 
   let sentCount = 0;
+  let registeredDevices = 0;
+  let pushedDevices = 0;
+
   for (const u of activeUsers) {
-    const created = await createAndSendNotification({
+    const res = await createAndSendNotificationWithReport({
       userId: u.id,
       type: params.type,
       title: params.title,
       body: params.body,
       data: params.data,
+      bypassCategoryCheck: true,
     });
-    if (created) sentCount += 1;
+    if (res.notification) sentCount += 1;
+    registeredDevices += res.pushDelivery.registeredDeviceCount;
+    pushedDevices += res.pushDelivery.sentCount;
   }
 
-  return { targetedUsers: activeUsers.length, sentCount };
+  return {
+    targetedUsers: activeUsers.length,
+    sentCount,
+    registeredDevices,
+    pushedDevices,
+    fcmConfigured: isFcmConfigured(),
+  };
 }

@@ -18,6 +18,8 @@ export const envSchema = z.object({
   JWT_SECRET: z.string().min(1, 'JWT_SECRET is required'),
   GEMINI_API_KEY: z.string().optional(),
   RESEND_API_KEY: z.string().optional(),
+  FIREBASE_SERVICE_ACCOUNT_JSON: z.string().optional(),
+  BROADCAST_SECRET: z.string().optional(),
   EMAIL_FROM: z.string().default('Bruno AI <onboarding@resend.dev>'),
   OTP_EXPIRY_MINUTES: z.coerce.number().int().min(1).max(60).default(10),
   AUTO_MIGRATE: z.preprocess(booleanPreprocess, z.boolean()).default(true),

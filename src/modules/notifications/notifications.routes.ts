@@ -1,5 +1,7 @@
-import type { FastifyInstance } from 'fastify';
+import crypto from 'node:crypto';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
+import { env } from '../../config/env.js';
 import { adminGuard } from '../../middleware/adminGuard.js';
 import { authGuard } from '../../middleware/authGuard.js';
 import { fail, ok } from '../../utils/response.js';
@@ -44,18 +46,13 @@ const pushTokenSchema = z.object({
   token: z
     .string()
     .trim()
-    .min(10)
-    .max(255)
-    .refine(
-      (t) =>
-        t.startsWith('ExponentPushToken[') || t.startsWith('ExpoPushToken['),
-      'Must be a valid Expo push token',
-    ),
+    .min(20, 'Must be a valid push token')
+    .max(512),
   platform: z.enum(['ios', 'android', 'web']).optional().default('android'),
 });
 
 const deletePushTokenSchema = z.object({
-  token: z.string().trim().min(10).max(255),
+  token: z.string().trim().min(10).max(512),
 });
 
 const idParamSchema = z.object({
@@ -79,6 +76,24 @@ const sendCustomSchema = z.object({
     .default('today'),
 });
 
+async function broadcastGuard(
+  request: FastifyRequest,
+  reply: FastifyReply,
+): Promise<void> {
+  const expectedSecret = (process.env.BROADCAST_SECRET || env.BROADCAST_SECRET || '').trim();
+  const providedRaw = request.headers['x-broadcast-key'];
+  const provided = typeof providedRaw === 'string' ? providedRaw.trim() : '';
+
+  if (expectedSecret && provided) {
+    const a = Buffer.from(provided, 'utf8');
+    const b = Buffer.from(expectedSecret, 'utf8');
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      return;
+    }
+  }
+
+  await adminGuard(request, reply);
+}
 export async function notificationsRoutes(app: FastifyInstance): Promise<void> {
   // Cron / scheduled trigger (allows x-cron-secret OR authenticated admin/user in dev)
   app.post(
@@ -389,10 +404,10 @@ export async function notificationsRoutes(app: FastifyInstance): Promise<void> {
     authed.post(
       '/notifications/broadcast',
       {
-        preHandler: [adminGuard],
+        preHandler: [broadcastGuard],
         schema: {
           tags: ['Notifications'],
-          summary: 'Admin broadcast notification to all active users',
+          summary: 'Admin broadcast notification to all active users & devices',
           security: [{ bearerAuth: [] }],
         },
       },
