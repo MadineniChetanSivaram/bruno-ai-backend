@@ -991,9 +991,17 @@ export async function executeCoachTool(
     ctx.syncFlags.programUpdated = true;
     ctx.syncFlags.profileUpdated = true;
     ctx.syncFlags.scheduleUpdated = true;
+    ctx.syncFlags.notificationsUpdated = true;
     ctx.actionsTaken.push(
       `Rebuilt ${program.splitType} plan (${program.goal}, ${effectiveDays}d/wk)`,
     );
+    void createAndSendNotification({
+      userId: ctx.userId,
+      type: 'workout_reminder',
+      title: `New Plan: ${program.name}`,
+      body: `Coach Bruno generated a ${effectiveDays}-day ${program.splitType} plan for your ${program.goal} goal.`,
+      data: { screen: 'plan' },
+    });
 
     return {
       success: true,
@@ -1056,7 +1064,15 @@ export async function executeCoachTool(
     ctx.syncFlags.programUpdated = true;
     ctx.syncFlags.scheduleUpdated = true;
     ctx.syncFlags.profileUpdated = true;
+    ctx.syncFlags.notificationsUpdated = true;
     ctx.actionsTaken.push(`Set ${DAY_NAMES[dayIdx]} → ${result.routineName}`);
+    void createAndSendNotification({
+      userId: ctx.userId,
+      type: 'workout_reminder',
+      title: `${DAY_NAMES[dayIdx]} Routine Updated`,
+      body: `Coach Bruno updated ${DAY_NAMES[dayIdx]} to ${result.routineName}.`,
+      data: { screen: 'today' },
+    });
 
     return {
       success: true,
@@ -1116,7 +1132,15 @@ export async function executeCoachTool(
     ctx.updatedWeeklySchedule = currentSchedule;
     ctx.syncFlags.scheduleUpdated = true;
     ctx.syncFlags.profileUpdated = true;
+    ctx.syncFlags.notificationsUpdated = true;
     ctx.actionsTaken.push(`Updated schedule (${appliedChanges.join(', ')})`);
+    void createAndSendNotification({
+      userId: ctx.userId,
+      type: 'workout_reminder',
+      title: 'Weekly Schedule Updated',
+      body: `Updated splits: ${appliedChanges.join(', ')}.`,
+      data: { screen: 'plan' },
+    });
 
     return {
       success: true,
@@ -1451,9 +1475,17 @@ export async function executeCoachTool(
     });
 
     ctx.syncFlags.dietUpdated = true;
+    ctx.syncFlags.notificationsUpdated = true;
     ctx.actionsTaken.push(
       `Updated diet (${plan.dietType}, ${plan.calories} kcal, ${plan.proteinG}g protein)`,
     );
+    void createAndSendNotification({
+      userId: ctx.userId,
+      type: 'diet_update',
+      title: 'Diet Plan Updated by Bruno AI',
+      body: `${plan.dietType.replace('_', '-').toUpperCase()} • ${plan.calories} kcal • ${plan.proteinG}g protein.`,
+      data: { screen: 'plan' },
+    });
 
     return {
       success: true,

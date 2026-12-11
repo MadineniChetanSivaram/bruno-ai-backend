@@ -64,6 +64,7 @@ const CONSOLE_HTML = `<!doctype html>
         </div>
       </div>
       <div class="row-inline">
+        <span id="accountBadge" class="pill hidden"></span>
         <a href="/docs" target="_blank">API Swagger Docs</a>
         <button id="logoutBtn" class="btn btn-ghost hidden" onclick="logout()">Sign Out</button>
       </div>
@@ -102,14 +103,22 @@ const CONSOLE_HTML = `<!doctype html>
               <input id="reminderHour" type="number" min="0" max="23" value="8" />
             </div>
             <div class="row">
-              <label>Timezone</label>
-              <input id="timezone" type="text" value="Asia/Kolkata" />
+              <label>Reminder Minute (0–59)</label>
+              <input id="reminderMinute" type="number" min="0" max="59" value="0" />
             </div>
+          </div>
+          <div class="row">
+            <label>Timezone</label>
+            <input id="timezone" type="text" value="Asia/Kolkata" />
           </div>
           <div class="row-inline" style="justify-content: space-between;">
             <span id="deviceBadge" class="pill">0 Push Devices</span>
-            <button class="btn" onclick="savePrefs()">Save Preferences</button>
+            <div class="row-inline">
+              <button class="btn btn-ghost" onclick="dispatchDueDaily()">Run Due Reminders</button>
+              <button class="btn" onclick="savePrefs()">Save Preferences</button>
+            </div>
           </div>
+          <p class="sub" style="margin-top: 8px;">Note: Match the signed-in email in Bruno App Profile &rarr; Settings. Instant killed-app Android push requires Firebase <code>google-services.json</code> + EAS <code>projectId</code>; otherwise messages sync automatically when the app opens or resumes.</p>
           <div id="prefsStatus" class="status"></div>
         </div>
 
@@ -203,12 +212,21 @@ const CONSOLE_HTML = `<!doctype html>
       document.getElementById('authCard').classList.remove('hidden');
       document.getElementById('consoleArea').classList.add('hidden');
       document.getElementById('logoutBtn').classList.add('hidden');
+      document.getElementById('accountBadge').classList.add('hidden');
     }
 
     async function showConsole() {
       document.getElementById('authCard').classList.add('hidden');
       document.getElementById('consoleArea').classList.remove('hidden');
       document.getElementById('logoutBtn').classList.remove('hidden');
+      try {
+        const me = await api('/api/v1/auth/me');
+        if (me && me.email) {
+          const b = document.getElementById('accountBadge');
+          b.textContent = me.email;
+          b.classList.remove('hidden');
+        }
+      } catch (_) {}
       await loadInbox();
     }
 
@@ -221,7 +239,10 @@ const CONSOLE_HTML = `<!doctype html>
         document.getElementById('dietReminders').checked = !!s.dietReminders;
         document.getElementById('coachUpdates').checked = !!s.coachUpdates;
         document.getElementById('reminderHour').value = s.reminderHour ?? 8;
-        document.getElementById('timezone').value = s.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+        document.getElementById('reminderMinute').value = s.reminderMinute ?? 0;
+        document.getElementById('timezone').value = s.timezone && s.timezone !== 'UTC'
+          ? s.timezone
+          : (Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC');
         document.getElementById('deviceBadge').textContent = (s.registeredDeviceCount || 0) + ' Push Devices';
         document.getElementById('unreadSpan').textContent = String(res.unreadCount || 0);
 
@@ -235,7 +256,7 @@ const CONSOLE_HTML = `<!doctype html>
           return '<div class="notif-item ' + (n.isRead ? '' : 'unread') + '">'
             + '<div><div><span class="pill">' + esc(n.type) + '</span><strong>' + esc(n.title) + '</strong></div>'
             + '<p class="sub" style="margin-top:4px;">' + esc(n.body) + '</p>'
-            + '<p class="sub" style="margin-top:4px;font-size:11px;">' + new Date(n.createdAt).toLocaleString() + (n.pushedAt ? ' • Pushed' : '') + '</p></div>'
+            + '<p class="sub" style="margin-top:4px;font-size:11px;">' + new Date(n.createdAt).toLocaleString() + (n.pushedAt ? ' • Remote Pushed' : ' • In-App Inbox') + '</p></div>'
             + '<div class="row-inline">'
             + (n.isRead ? '' : '<button class="btn btn-ghost" onclick="markOne(\\'' + esc(n.id) + '\\')">Read</button>')
             + '<button class="btn btn-danger" onclick="delOne(\\'' + esc(n.id) + '\\')">Delete</button>'
@@ -256,6 +277,7 @@ const CONSOLE_HTML = `<!doctype html>
             dietReminders: document.getElementById('dietReminders').checked,
             coachUpdates: document.getElementById('coachUpdates').checked,
             reminderHour: Number(document.getElementById('reminderHour').value),
+            reminderMinute: Number(document.getElementById('reminderMinute').value),
             timezone: document.getElementById('timezone').value.trim(),
           }),
         });
@@ -266,12 +288,24 @@ const CONSOLE_HTML = `<!doctype html>
       }
     }
 
+    function describeDelivery(res) {
+      const p = res && res.pushDelivery;
+      if (!p) return { msg: 'Saved to in-app inbox.', err: false };
+      if (p.sentCount > 0) {
+        return { msg: 'Delivered to ' + p.sentCount + ' push device(s) + in-app inbox!', err: false };
+      }
+      if (p.registeredDeviceCount === 0) {
+        return { msg: 'Saved to in-app inbox (no remote push token registered for this account yet — app syncs on open/foreground).', err: true };
+      }
+      return { msg: 'Saved to inbox; remote push failed (' + (p.reason || 'unknown') + ').', err: true };
+    }
+
     async function sendCustom() {
       const title = document.getElementById('msgTitle').value.trim();
       const body = document.getElementById('msgBody').value.trim();
       if (!title || !body) return setStatus('sendStatus', 'Enter title and message.', true);
       try {
-        await api('/api/v1/notifications/send', {
+        const res = await api('/api/v1/notifications/send', {
           method: 'POST',
           body: JSON.stringify({
             title,
@@ -282,7 +316,8 @@ const CONSOLE_HTML = `<!doctype html>
         });
         document.getElementById('msgTitle').value = '';
         document.getElementById('msgBody').value = '';
-        setStatus('sendStatus', 'Notification created & dispatched!');
+        const d = describeDelivery(res);
+        setStatus('sendStatus', d.msg, d.err);
         await loadInbox();
       } catch (e) {
         setStatus('sendStatus', e.message, true);
@@ -291,11 +326,22 @@ const CONSOLE_HTML = `<!doctype html>
 
     async function sendTest() {
       try {
-        await api('/api/v1/notifications/test', { method: 'POST', body: '{}' });
-        setStatus('sendStatus', 'Test notification sent!');
+        const res = await api('/api/v1/notifications/test', { method: 'POST', body: '{}' });
+        const d = describeDelivery(res);
+        setStatus('sendStatus', d.msg, d.err);
         await loadInbox();
       } catch (e) {
         setStatus('sendStatus', e.message, true);
+      }
+    }
+
+    async function dispatchDueDaily() {
+      try {
+        const res = await api('/api/v1/notifications/dispatch-daily', { method: 'POST', body: '{}' });
+        setStatus('prefsStatus', 'Checked ' + res.checkedUsers + ' users, sent ' + res.sentCount + ' due reminder(s).');
+        await loadInbox();
+      } catch (e) {
+        setStatus('prefsStatus', e.message, true);
       }
     }
 

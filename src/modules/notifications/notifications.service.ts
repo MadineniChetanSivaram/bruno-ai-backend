@@ -36,6 +36,13 @@ export interface NotificationItemDTO {
   createdAt: string;
 }
 
+export interface PushDeliveryReport {
+  attempted: boolean;
+  registeredDeviceCount: number;
+  sentCount: number;
+  reason: string | null;
+}
+
 function toSettingsDTO(
   row: typeof notificationSettings.$inferSelect,
 ): NotificationSettingsDTO {
@@ -206,6 +213,12 @@ export async function removeExpoPushToken(
   return toSettingsDTO(updated!);
 }
 
+interface ExpoDispatchResult {
+  sent: boolean;
+  deliveredCount: number;
+  errorReason: string | null;
+}
+
 async function dispatchExpoPush(
   userId: string,
   tokens: ExpoPushTokenEntry[],
@@ -214,7 +227,7 @@ async function dispatchExpoPush(
     body: string;
     data?: Record<string, unknown>;
   },
-): Promise<boolean> {
+): Promise<ExpoDispatchResult> {
   const validTokens = tokens
     .map((t) => t.token)
     .filter(
@@ -223,13 +236,18 @@ async function dispatchExpoPush(
     );
 
   if (validTokens.length === 0) {
-    return false;
+    return {
+      sent: false,
+      deliveredCount: 0,
+      errorReason: 'no_valid_expo_tokens',
+    };
   }
 
   try {
     const messages = validTokens.map((to) => ({
       to,
       sound: 'default',
+      priority: 'high',
       title: payload.title,
       body: payload.body,
       data: payload.data ?? {},
@@ -248,20 +266,33 @@ async function dispatchExpoPush(
     });
 
     if (!res.ok) {
-      return false;
+      return {
+        sent: false,
+        deliveredCount: 0,
+        errorReason: `expo_http_${res.status}`,
+      };
     }
 
     const json = (await res.json()) as {
-      data?: Array<{ status?: string; details?: { error?: string } }>;
+      data?: Array<{
+        status?: string;
+        message?: string;
+        details?: { error?: string };
+      }>;
     };
 
     const invalidTokens = new Set<string>();
+    const ticketErrors: string[] = [];
+    let okCount = 0;
+
     (json.data || []).forEach((ticket, idx) => {
-      if (
-        ticket?.status === 'error' &&
-        ticket?.details?.error === 'DeviceNotRegistered' &&
-        validTokens[idx]
-      ) {
+      if (ticket?.status === 'ok') {
+        okCount += 1;
+        return;
+      }
+      const errCode = ticket?.details?.error || ticket?.message || 'ticket_error';
+      ticketErrors.push(errCode);
+      if (errCode === 'DeviceNotRegistered' && validTokens[idx]) {
         invalidTokens.add(validTokens[idx]);
       }
     });
@@ -275,9 +306,20 @@ async function dispatchExpoPush(
         .catch(() => {});
     }
 
-    return true;
-  } catch {
-    return false;
+    return {
+      sent: okCount > 0,
+      deliveredCount: okCount,
+      errorReason:
+        okCount > 0
+          ? null
+          : ticketErrors[0] || 'expo_ticket_rejected',
+    };
+  } catch (err) {
+    return {
+      sent: false,
+      deliveredCount: 0,
+      errorReason: err instanceof Error ? err.message : 'expo_network_error',
+    };
   }
 }
 
@@ -297,32 +339,57 @@ function isCategoryEnabled(
   return true;
 }
 
-export async function createAndSendNotification(params: {
+export async function createAndSendNotificationWithReport(params: {
   userId: string;
   type: NotificationType;
   title: string;
   body: string;
   data?: Record<string, unknown>;
   bypassCategoryCheck?: boolean;
-}): Promise<NotificationItemDTO | null> {
+}): Promise<{
+  notification: NotificationItemDTO | null;
+  pushDelivery: PushDeliveryReport;
+}> {
   try {
     const settings = await getOrCreateSettingsRow(params.userId);
-    if (!params.bypassCategoryCheck && !isCategoryEnabled(settings, params.type)) {
-      return null;
-    }
-
     const tokens = Array.isArray(settings.expoPushTokensJson)
       ? settings.expoPushTokensJson
       : [];
 
+    if (!params.bypassCategoryCheck && !isCategoryEnabled(settings, params.type)) {
+      return {
+        notification: null,
+        pushDelivery: {
+          attempted: false,
+          registeredDeviceCount: tokens.length,
+          sentCount: 0,
+          reason: 'category_disabled',
+        },
+      };
+    }
+
     let pushedAt: Date | null = null;
-    if (settings.pushEnabled && tokens.length > 0) {
-      const sent = await dispatchExpoPush(params.userId, tokens, {
+    const pushDelivery: PushDeliveryReport = {
+      attempted: false,
+      registeredDeviceCount: tokens.length,
+      sentCount: 0,
+      reason: null,
+    };
+
+    if (!settings.pushEnabled) {
+      pushDelivery.reason = 'push_disabled';
+    } else if (tokens.length === 0) {
+      pushDelivery.reason = 'no_registered_devices';
+    } else {
+      pushDelivery.attempted = true;
+      const dispatch = await dispatchExpoPush(params.userId, tokens, {
         title: params.title,
         body: params.body,
         data: params.data,
       });
-      if (sent) {
+      pushDelivery.sentCount = dispatch.deliveredCount;
+      pushDelivery.reason = dispatch.errorReason;
+      if (dispatch.sent) {
         pushedAt = new Date();
       }
     }
@@ -340,10 +407,33 @@ export async function createAndSendNotification(params: {
       })
       .returning();
 
-    return created ? toNotificationDTO(created) : null;
-  } catch {
-    return null;
+    return {
+      notification: created ? toNotificationDTO(created) : null,
+      pushDelivery,
+    };
+  } catch (err) {
+    return {
+      notification: null,
+      pushDelivery: {
+        attempted: false,
+        registeredDeviceCount: 0,
+        sentCount: 0,
+        reason: err instanceof Error ? err.message : 'unexpected_error',
+      },
+    };
   }
+}
+
+export async function createAndSendNotification(params: {
+  userId: string;
+  type: NotificationType;
+  title: string;
+  body: string;
+  data?: Record<string, unknown>;
+  bypassCategoryCheck?: boolean;
+}): Promise<NotificationItemDTO | null> {
+  const res = await createAndSendNotificationWithReport(params);
+  return res.notification;
 }
 
 export async function seedDailyReminderIfNeeded(userId: string): Promise<void> {

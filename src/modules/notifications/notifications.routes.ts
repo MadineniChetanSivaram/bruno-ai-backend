@@ -5,7 +5,7 @@ import { authGuard } from '../../middleware/authGuard.js';
 import { fail, ok } from '../../utils/response.js';
 import {
   broadcastNotification,
-  createAndSendNotification,
+  createAndSendNotificationWithReport,
   deleteUserNotifications,
   dispatchScheduledDailyReminders,
   getNotificationPreferences,
@@ -345,7 +345,7 @@ export async function notificationsRoutes(app: FastifyInstance): Promise<void> {
         },
       },
       async (request, reply) => {
-        const item = await createAndSendNotification({
+        const result = await createAndSendNotificationWithReport({
           userId: request.userId!,
           type: 'coach_tip',
           title: 'Bruno AI Notifications Ready',
@@ -353,7 +353,7 @@ export async function notificationsRoutes(app: FastifyInstance): Promise<void> {
           data: { screen: 'ai' },
           bypassCategoryCheck: true,
         });
-        return reply.status(201).send(ok({ notification: item }));
+        return reply.status(201).send(ok(result));
       },
     );
 
@@ -374,7 +374,7 @@ export async function notificationsRoutes(app: FastifyInstance): Promise<void> {
             .send(fail('VALIDATION_ERROR', 'Invalid notification payload', parsed.error.issues));
         }
 
-        const item = await createAndSendNotification({
+        const result = await createAndSendNotificationWithReport({
           userId: request.userId!,
           type: parsed.data.type,
           title: parsed.data.title,
@@ -382,7 +382,7 @@ export async function notificationsRoutes(app: FastifyInstance): Promise<void> {
           data: { screen: parsed.data.screen },
           bypassCategoryCheck: true,
         });
-        return reply.status(201).send(ok({ notification: item }));
+        return reply.status(201).send(ok(result));
       },
     );
 
