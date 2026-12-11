@@ -288,6 +288,7 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
             expiresInMinutes: result.expiresInMinutes,
             emailSent: result.emailSent,
             pushSent: result.pushSent,
+            emailDeliveryConfigured: result.emailDeliveryConfigured,
             message:
               'If an account exists for that email, a 6-digit verification code has been sent.',
             ...(result.devOtp ? { devOtp: result.devOtp } : {}),

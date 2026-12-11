@@ -133,6 +133,7 @@ export interface RequestOtpResult {
   accepted: boolean;
   emailSent: boolean;
   pushSent: boolean;
+  emailDeliveryConfigured: boolean;
   expiresInMinutes: number;
   devOtp?: string;
 }
@@ -159,6 +160,7 @@ export async function requestPasswordResetOtp(rawEmail: string): Promise<Request
       accepted: true,
       emailSent: false,
       pushSent: false,
+      emailDeliveryConfigured: Boolean(env.RESEND_API_KEY),
       expiresInMinutes: env.OTP_EXPIRY_MINUTES,
     };
   }
@@ -204,6 +206,7 @@ export async function requestPasswordResetOtp(rawEmail: string): Promise<Request
     accepted: true,
     emailSent,
     pushSent,
+    emailDeliveryConfigured: Boolean(env.RESEND_API_KEY),
     expiresInMinutes: env.OTP_EXPIRY_MINUTES,
     ...(env.NODE_ENV !== 'production' ? { devOtp: otp } : {}),
   };
