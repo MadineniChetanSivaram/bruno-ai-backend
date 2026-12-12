@@ -19,6 +19,13 @@ import {
 export type CoachCategory = 'swap' | 'overload' | 'form' | 'recovery' | 'general';
 
 export const COACH_MODEL = 'gemini-3.5-flash-lite';
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function normalizeUuidParam(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return UUID_REGEX.test(trimmed) ? trimmed : null;
+}
 const COACH_GENERATION_CONFIG = {
   thinking_level: 'minimal' as const,
   max_output_tokens: 700,
@@ -259,10 +266,7 @@ export async function runCoachChatTurn(params: {
   context?: Record<string, unknown>;
 }) {
   const category = classifyQuery(params.userMessage);
-  const requestedSessionId =
-    typeof params.context?.activeSessionId === 'string'
-      ? params.context.activeSessionId
-      : null;
+  const requestedSessionId = normalizeUuidParam(params.context?.activeSessionId);
   const chatSessionId =
     typeof params.sessionId === 'string' && params.sessionId.trim().length > 0
       ? params.sessionId.trim()

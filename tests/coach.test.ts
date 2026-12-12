@@ -1,10 +1,27 @@
 import { describe, expect, it } from 'vitest';
-import { classifyQuery, COACH_MODEL } from '../src/modules/coach/coach.service.js';
+import {
+  classifyQuery,
+  COACH_MODEL,
+  normalizeUuidParam,
+} from '../src/modules/coach/coach.service.js';
 import { COACH_TOOLS, computeBmiCategory } from '../src/modules/coach/coach.tools.js';
 
 describe('coach service', () => {
   it('uses fast current Gemini 3.5 Flash-Lite model', () => {
     expect(COACH_MODEL).toBe('gemini-3.5-flash-lite');
+  });
+
+  it('safely normalizes activeSessionId UUIDs and rejects local fallback IDs', () => {
+    expect(normalizeUuidParam('c647fc1d-8f78-4d18-a48d-a4eb4f878da2')).toBe(
+      'c647fc1d-8f78-4d18-a48d-a4eb4f878da2',
+    );
+    expect(normalizeUuidParam('  C647FC1D-8F78-4D18-A48D-A4EB4F878DA2  ')).toBe(
+      'C647FC1D-8F78-4D18-A48D-A4EB4F878DA2',
+    );
+    expect(normalizeUuidParam('session_w1_d1')).toBeNull();
+    expect(normalizeUuidParam('')).toBeNull();
+    expect(normalizeUuidParam(undefined)).toBeNull();
+    expect(normalizeUuidParam(12345)).toBeNull();
   });
 
   it('classifies coaching queries accurately', () => {

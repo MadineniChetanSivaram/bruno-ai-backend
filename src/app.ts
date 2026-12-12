@@ -33,6 +33,7 @@ export interface AppOptions {
 
 export function buildApp(options?: AppOptions): FastifyInstance {
   const app = Fastify({
+    trustProxy: true,
     logger:
       env.NODE_ENV === 'test'
         ? false
