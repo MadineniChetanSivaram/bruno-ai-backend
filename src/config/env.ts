@@ -25,6 +25,7 @@ export const envSchema = z.object({
   SMTP_USER: z.string().optional(),
   SMTP_PASS: z.string().optional(),
   SMTP_FROM: z.string().optional(),
+  MAIL_WEBHOOK_URL: z.string().optional(),
   FIREBASE_SERVICE_ACCOUNT_JSON: z.string().optional(),
   BROADCAST_SECRET: z.string().optional(),
   EMAIL_FROM: z.string().default('Bruno AI <onboarding@resend.dev>'),

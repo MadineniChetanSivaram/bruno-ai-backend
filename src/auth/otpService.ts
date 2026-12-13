@@ -17,14 +17,28 @@ const EXPO_PUSH_URL = 'https://exp.host/--/api/v2/push/send';
 export function isEmailDeliveryConfigured(cfg: {
   RESEND_API_KEY?: string;
   BREVO_API_KEY?: string;
+  MAIL_WEBHOOK_URL?: string;
   SMTP_USER?: string;
   SMTP_PASS?: string;
 } = env): boolean {
   return Boolean(
     cfg.RESEND_API_KEY?.trim() ||
       cfg.BREVO_API_KEY?.trim() ||
+      cfg.MAIL_WEBHOOK_URL?.trim() ||
       (cfg.SMTP_USER?.trim() && cfg.SMTP_PASS?.trim()),
   );
+}
+
+function classifyEmailError(err: unknown): string {
+  const msg = (err instanceof Error ? err.message : String(err)).toUpperCase();
+  if (msg.includes('ETIMEDOUT') || msg.includes('TIMEOUT')) return 'SMTP_TIMEOUT';
+  if (msg.includes('ECONNREFUSED') || msg.includes('ENETUNREACH') || msg.includes('EHOSTUNREACH')) {
+    return 'SMTP_PORT_BLOCKED';
+  }
+  if (msg.includes('535') || msg.includes('AUTH') || msg.includes('INVALID LOGIN')) {
+    return 'SMTP_AUTH_FAILED';
+  }
+  return 'DELIVERY_ERROR';
 }
 
 function extractEmailAddress(rawFrom: string): string {
@@ -56,9 +70,9 @@ async function sendOtpEmail(
   recipientName: string | null,
   otp: string,
   expiryMinutes: number,
-): Promise<boolean> {
+): Promise<{ sent: boolean; channel?: string; failureCode?: string }> {
   if (!isEmailDeliveryConfigured()) {
-    return false;
+    return { sent: false, failureCode: 'NOT_CONFIGURED' };
   }
 
   const greeting = recipientName ? `Hi ${recipientName},` : 'Hey Athlete,';
@@ -74,37 +88,30 @@ async function sendOtpEmail(
     </div>
   `.trim();
 
-  // 1. Direct SMTP (e.g. free Gmail App Password via nodemailer, works to any recipient)
-  if (env.SMTP_USER && env.SMTP_PASS) {
+  let lastFailure: string | undefined;
+
+  // 1. Optional HTTPS Mail Webhook (e.g. Google Apps Script Gmail sender over port 443)
+  if (env.MAIL_WEBHOOK_URL?.trim()) {
     try {
-      const transporter = nodemailer.createTransport({
-        host: env.SMTP_HOST,
-        port: env.SMTP_PORT,
-        secure: env.SMTP_SECURE,
-        auth: {
-          user: env.SMTP_USER,
-          pass: env.SMTP_PASS.replace(/\s+/g, ''),
-        },
-        connectionTimeout: 8000,
-        greetingTimeout: 8000,
-        socketTimeout: 10000,
+      const res = await fetch(env.MAIL_WEBHOOK_URL.trim(), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ to: recipientEmail, subject, text, html, otp }),
+        signal: AbortSignal.timeout(9000),
       });
-      const smtpFrom = env.SMTP_FROM || `Bruno AI <${env.SMTP_USER}>`;
-      await transporter.sendMail({
-        from: smtpFrom,
-        to: recipientEmail,
-        subject,
-        text,
-        html,
-      });
-      return true;
+      if (res.ok) {
+        return { sent: true, channel: 'webhook' };
+      }
+      lastFailure = `WEBHOOK_HTTP_${res.status}`;
+      console.warn('[OtpService] Mail webhook failed with status:', res.status);
     } catch (err) {
-      console.warn('[OtpService] SMTP email delivery error:', err instanceof Error ? err.message : String(err));
+      lastFailure = classifyEmailError(err);
+      console.warn('[OtpService] Mail webhook error:', err instanceof Error ? err.message : String(err));
     }
   }
 
   // 2. Brevo Transactional HTTPS API (works over port 443 with single verified Gmail sender)
-  if (env.BREVO_API_KEY) {
+  if (env.BREVO_API_KEY?.trim()) {
     try {
       const senderEmail = extractEmailAddress(
         env.SMTP_FROM || env.SMTP_USER || env.EMAIL_FROM,
@@ -112,7 +119,7 @@ async function sendOtpEmail(
       const res = await fetch(BREVO_URL, {
         method: 'POST',
         headers: {
-          'api-key': env.BREVO_API_KEY,
+          'api-key': env.BREVO_API_KEY.trim(),
           'Content-Type': 'application/json',
           Accept: 'application/json',
         },
@@ -126,21 +133,65 @@ async function sendOtpEmail(
         signal: AbortSignal.timeout(8000),
       });
       if (res.ok) {
-        return true;
+        return { sent: true, channel: 'brevo' };
       }
+      lastFailure = `BREVO_HTTP_${res.status}`;
       console.warn('[OtpService] Brevo email delivery failed with status:', res.status);
     } catch (err) {
+      lastFailure = classifyEmailError(err);
       console.warn('[OtpService] Brevo email delivery error:', err instanceof Error ? err.message : String(err));
     }
   }
 
-  // 3. Resend API (when using a verified domain on Resend)
-  if (env.RESEND_API_KEY) {
+  // 3. Direct SMTP (tries configured port, then 587 STARTTLS if initial port is blocked/times out)
+  if (env.SMTP_USER?.trim() && env.SMTP_PASS?.trim()) {
+    const smtpFrom = env.SMTP_FROM || `Bruno AI <${env.SMTP_USER.trim()}>`;
+    const attempts =
+      env.SMTP_PORT === 587
+        ? [{ port: 587, secure: false }]
+        : [
+            { port: env.SMTP_PORT, secure: env.SMTP_SECURE },
+            { port: 587, secure: false },
+          ];
+    for (const attempt of attempts) {
+      try {
+        const transporter = nodemailer.createTransport({
+          host: env.SMTP_HOST,
+          port: attempt.port,
+          secure: attempt.secure,
+          auth: {
+            user: env.SMTP_USER.trim(),
+            pass: env.SMTP_PASS.replace(/\s+/g, ''),
+          },
+          connectionTimeout: 4500,
+          greetingTimeout: 4500,
+          socketTimeout: 7000,
+        });
+        await transporter.sendMail({
+          from: smtpFrom,
+          to: recipientEmail,
+          subject,
+          text,
+          html,
+        });
+        return { sent: true, channel: 'smtp' };
+      } catch (err) {
+        lastFailure = classifyEmailError(err);
+        console.warn(
+          `[OtpService] SMTP (${env.SMTP_HOST}:${attempt.port}) delivery error:`,
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    }
+  }
+
+  // 4. Resend API (when using a verified domain on Resend)
+  if (env.RESEND_API_KEY?.trim()) {
     try {
       const res = await fetch(RESEND_URL, {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${env.RESEND_API_KEY}`,
+          Authorization: `Bearer ${env.RESEND_API_KEY.trim()}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -154,15 +205,17 @@ async function sendOtpEmail(
       });
 
       if (res.ok) {
-        return true;
+        return { sent: true, channel: 'resend' };
       }
+      lastFailure = `RESEND_HTTP_${res.status}`;
       console.warn('[OtpService] Resend email delivery failed with status:', res.status);
     } catch (err) {
+      lastFailure = classifyEmailError(err);
       console.warn('[OtpService] Resend email delivery error:', err instanceof Error ? err.message : String(err));
     }
   }
 
-  return false;
+  return { sent: false, failureCode: lastFailure || 'DELIVERY_FAILED' };
 }
 
 async function sendEphemeralPushOtp(
@@ -238,6 +291,7 @@ export interface RequestOtpResult {
   emailSent: boolean;
   pushSent: boolean;
   emailDeliveryConfigured: boolean;
+  emailFailureCode?: string;
   expiresInMinutes: number;
   devOtp?: string;
 }
@@ -290,7 +344,8 @@ export async function requestPasswordResetOtp(rawEmail: string): Promise<Request
     });
   });
 
-  const emailSent = await sendOtpEmail(email, user.name, otp, env.OTP_EXPIRY_MINUTES);
+  const emailRes = await sendOtpEmail(email, user.name, otp, env.OTP_EXPIRY_MINUTES);
+  const emailSent = emailRes.sent;
   const pushSent = !emailSent
     ? await sendEphemeralPushOtp(user.id, otp, env.OTP_EXPIRY_MINUTES)
     : false;
@@ -301,6 +356,7 @@ export async function requestPasswordResetOtp(rawEmail: string): Promise<Request
         event: 'password_reset_otp_created',
         userId: user.id,
         channel: 'none_configured',
+        emailFailureCode: emailRes.failureCode,
         expiresAt: expiresAt.toISOString(),
       }),
     );
@@ -311,6 +367,7 @@ export async function requestPasswordResetOtp(rawEmail: string): Promise<Request
     emailSent,
     pushSent,
     emailDeliveryConfigured: isEmailDeliveryConfigured(),
+    ...(emailRes.failureCode ? { emailFailureCode: emailRes.failureCode } : {}),
     expiresInMinutes: env.OTP_EXPIRY_MINUTES,
     ...(env.NODE_ENV !== 'production' ? { devOtp: otp } : {}),
   };
