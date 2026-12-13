@@ -1,5 +1,6 @@
 import Fastify from 'fastify';
 import type { FastifyError, FastifyInstance } from 'fastify';
+import multipart from '@fastify/multipart';
 import crypto from 'node:crypto';
 import { ZodError } from 'zod';
 import { env } from './config/env.js';
@@ -34,6 +35,7 @@ export interface AppOptions {
 export function buildApp(options?: AppOptions): FastifyInstance {
   const app = Fastify({
     trustProxy: true,
+    bodyLimit: 20 * 1024 * 1024,
     logger:
       env.NODE_ENV === 'test'
         ? false
@@ -118,6 +120,13 @@ export function buildApp(options?: AppOptions): FastifyInstance {
       .send(fail('RESOURCE_NOT_FOUND', 'Route not found', []));
   });
 
+  app.register(multipart, {
+    limits: {
+      fileSize: 25 * 1024 * 1024,
+      files: 3,
+      fields: 10,
+    },
+  });
   app.register(registerHelmet, options?.helmet || {});
   app.register(registerCors, options?.cors || {});
   app.register(registerRateLimiter, options?.rateLimit || {});

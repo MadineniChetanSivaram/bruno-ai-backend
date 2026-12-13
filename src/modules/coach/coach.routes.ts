@@ -9,13 +9,35 @@ import { fail, ok } from '../../utils/response.js';
 import { getUserAnalyticsSnapshot } from '../analytics/analytics.routes.js';
 import { getRecoverySummaryForUser } from '../overload/overload.routes.js';
 import { getActiveProgramForUser } from '../programs/programs.service.js';
-import { COACH_MODEL, runCoachChatTurn } from './coach.service.js';
+import {
+  COACH_MODEL,
+  type CoachMediaAttachment,
+  runCoachChatTurn,
+} from './coach.service.js';
+
+const mediaItemSchema = z.object({
+  kind: z.enum(['image', 'video']),
+  mimeType: z.string().trim().min(3).max(100),
+  data: z.string().min(1),
+  fileName: z.string().trim().max(255).optional(),
+});
 
 const chatSchema = z.object({
-  message: z.string().trim().min(1).max(2000),
+  message: z.string().trim().max(2000).optional().default(''),
   sessionId: z.string().trim().min(1).max(128).optional(),
   context: z.record(z.string(), z.unknown()).optional(),
+  media: z.array(mediaItemSchema).max(3).optional(),
 });
+
+function inferAttachmentKind(mimeType: string): 'image' | 'video' | null {
+  const lower = mimeType.toLowerCase();
+  if (lower.startsWith('image/')) return 'image';
+  if (lower.startsWith('video/')) return 'video';
+  return null;
+}
+
+const DEFAULT_MEDIA_PROMPT =
+  'Analyze this image/video and give me specific gym coaching feedback.';
 
 const historyQuerySchema = z.object({
   sessionId: z.string().trim().min(1).max(128).optional(),
@@ -208,11 +230,77 @@ export async function coachRoutes(app: FastifyInstance): Promise<void> {
     {
       schema: {
         tags: ['AI Coach'],
-        summary: 'Chat with Coach Bruno AI (Gemini Flash + live workout tools)',
+        summary: 'Chat with Coach Bruno AI (supports text, images, videos & live workout tools)',
         security: [{ bearerAuth: [] }],
       },
     },
     async (request, reply) => {
+      if (request.isMultipart()) {
+        let message = '';
+        let sessionId: string | undefined;
+        let context: Record<string, unknown> | undefined;
+        const attachments: CoachMediaAttachment[] = [];
+
+        for await (const part of request.parts()) {
+          if (part.type === 'file') {
+            const mime = (part.mimetype || '').toLowerCase();
+            const kind = inferAttachmentKind(mime);
+            if (!kind) {
+              // Consume stream so request finishes cleanly
+              await part.toBuffer();
+              return reply
+                .status(400)
+                .send(
+                  fail(
+                    'VALIDATION_ERROR',
+                    'Only image and video files are supported for AI analysis.',
+                    [],
+                  ),
+                );
+            }
+            const buffer = await part.toBuffer();
+            if (buffer.byteLength > 0) {
+              attachments.push({
+                kind,
+                mimeType: mime,
+                buffer,
+                fileName: part.filename || undefined,
+              });
+            }
+          } else if (part.fieldname === 'message' && typeof part.value === 'string') {
+            message = part.value.trim();
+          } else if (part.fieldname === 'sessionId' && typeof part.value === 'string') {
+            const trimmed = part.value.trim();
+            if (trimmed) sessionId = trimmed;
+          } else if (part.fieldname === 'context' && typeof part.value === 'string') {
+            try {
+              const parsedCtx = JSON.parse(part.value);
+              if (parsedCtx && typeof parsedCtx === 'object' && !Array.isArray(parsedCtx)) {
+                context = parsedCtx as Record<string, unknown>;
+              }
+            } catch {
+              // Ignore malformed optional context
+            }
+          }
+        }
+
+        if (!message && attachments.length === 0) {
+          return reply
+            .status(400)
+            .send(fail('VALIDATION_ERROR', 'Message or media attachment is required', []));
+        }
+
+        const result = await runCoachChatTurn({
+          userId: request.userId!,
+          userMessage: (message || DEFAULT_MEDIA_PROMPT).slice(0, 2000),
+          sessionId,
+          context,
+          attachments,
+        });
+
+        return reply.status(200).send(ok(result));
+      }
+
       const parsed = chatSchema.safeParse(request.body);
       if (!parsed.success) {
         return reply
@@ -220,11 +308,27 @@ export async function coachRoutes(app: FastifyInstance): Promise<void> {
           .send(fail('VALIDATION_ERROR', 'Invalid message payload', parsed.error.issues));
       }
 
+      const jsonAttachments: CoachMediaAttachment[] = (parsed.data.media || [])
+        .map((m) => ({
+          kind: m.kind,
+          mimeType: m.mimeType,
+          buffer: Buffer.from(m.data, 'base64'),
+          fileName: m.fileName,
+        }))
+        .filter((a) => a.buffer.byteLength > 0);
+
+      if (!parsed.data.message && jsonAttachments.length === 0) {
+        return reply
+          .status(400)
+          .send(fail('VALIDATION_ERROR', 'Message or media attachment is required', []));
+      }
+
       const result = await runCoachChatTurn({
         userId: request.userId!,
-        userMessage: parsed.data.message,
+        userMessage: (parsed.data.message || DEFAULT_MEDIA_PROMPT).slice(0, 2000),
         sessionId: parsed.data.sessionId,
         context: parsed.data.context,
+        attachments: jsonAttachments,
       });
 
       return reply.status(200).send(ok(result));

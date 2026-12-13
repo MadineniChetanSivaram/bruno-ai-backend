@@ -18,6 +18,18 @@ import {
 
 export type CoachCategory = 'swap' | 'overload' | 'form' | 'recovery' | 'general';
 
+export interface CoachMediaAttachment {
+  kind: 'image' | 'video';
+  mimeType: string;
+  buffer: Buffer;
+  fileName?: string;
+}
+
+type CoachInputBlock =
+  | { type: 'text'; text: string }
+  | { type: 'image'; data?: string; uri?: string; mime_type: string }
+  | { type: 'video'; data?: string; uri?: string; mime_type: string };
+
 export const COACH_MODEL = 'gemini-3.5-flash-lite';
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -31,6 +43,8 @@ const COACH_GENERATION_CONFIG = {
   max_output_tokens: 700,
 };
 const COACH_CALL_TIMEOUT_MS = 22_000;
+const COACH_MEDIA_CALL_TIMEOUT_MS = 45_000;
+const INLINE_IMAGE_MAX_BYTES = 5 * 1024 * 1024;
 
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -264,7 +278,10 @@ export async function runCoachChatTurn(params: {
   userMessage: string;
   sessionId?: string;
   context?: Record<string, unknown>;
+  attachments?: CoachMediaAttachment[];
 }) {
+  const attachments = params.attachments?.filter((a) => a.buffer.byteLength > 0) || [];
+  const hasMedia = attachments.length > 0;
   const category = classifyQuery(params.userMessage);
   const requestedSessionId = normalizeUuidParam(params.context?.activeSessionId);
   const chatSessionId =
@@ -600,7 +617,8 @@ export async function runCoachChatTurn(params: {
     `Current/Next Routine (${targetRoutine?.split_name || 'N/A'}): ${todayExercisesText}.`,
     'YOU HAVE FULL ACCESS TO THE APP VIA TOOLS: Change today/weekday routine & exercises in one step (set_day_workout_routine), inspect the program (get_program_overview), rebuild the full training program/goal/days/duration (regenerate_workout_program), rearrange Mon-Sun days (update_weekly_schedule), swap/add/edit sets-reps-weight-RPE/remove single exercises (swap_routine_exercise, add_exercise_to_routine, update_routine_exercise, remove_exercise_from_routine), calculate & log BMI + healthy range (calculate_and_log_bmi), run deep bodyweight + lifting weight PR/volume analysis (get_weight_and_bmi_analysis, get_overload_recommendations), update joint protections (update_joint_constraint), update diet plans (update_diet_plan), update profile (update_user_profile), manage gyms (manage_gym_profile), and manage notifications (manage_notifications).',
     'CRITICAL RULE FOR CHANGING TODAY OR ANY DAY ROUTINE: Whenever the user asks to change/replace/set today\'s routine (e.g., "change routine to pull", "make today pull day", "give me push workout today", or replacing a Rest Day with a workout), ALWAYS call "set_day_workout_routine" with day="today" and the requested splitType (+ optional exerciseQueries). Do NOT leave today scheduled as "rest" when they asked for a workout, and do NOT use multiple swap_routine_exercise calls to rebuild a whole split!',
-    'Formatting rules: Match reply depth to the request — short natural reply for greetings (<20 words); concise actionable summary (<85 words) for normal actions; detailed structured bullets (<160 words) for multi-metric BMI/weight analyses or full plan overviews. Always match the user unit preference (kg or lbs). Use clean "• " bullets instead of "*" or "-", and never output raw Markdown asterisks (** or *), backticks, or # headings.',
+    'MULTIMODAL ANALYSIS (IMAGES & VIDEOS): When the user attaches an image or video (lifting form check, posture, gym equipment/machine, meal/food/nutrition label, or progress photo), inspect the visual evidence directly and thoroughly. For exercise form videos or photos: evaluate bar/limb path, joint alignment, depth/ROM, tempo, and safety risks, and recommend concrete technique cues or weight/swap adjustments (respecting active joint constraints). For gym equipment photos: identify the machine/gear and explain how to set it up or swap it into today\'s workout. For meals/labels: estimate protein, calories, and fit with their goal.',
+    'Formatting rules: Match reply depth to the request — short natural reply for greetings (<20 words); concise actionable summary (<85 words) for normal actions; detailed structured bullets (<160 words) for multi-metric BMI/weight analyses, image/video form breakdowns, or full plan overviews. Always match the user unit preference (kg or lbs). Use clean "• " bullets instead of "*" or "-", and never output raw Markdown asterisks (** or *), backticks, or # headings.',
   ].join('\n');
 
   const emptySyncFlags: CoachSyncFlags = {
@@ -630,11 +648,13 @@ export async function runCoachChatTurn(params: {
   let aiReply: string | null = null;
   let finalInteractionId: string | null = null;
   let aiPowered = false;
+  let usedModel = COACH_MODEL;
 
   if (env.GEMINI_API_KEY) {
-    try {
-      const ai = new GoogleGenAI({ apiKey: env.GEMINI_API_KEY });
+    const ai = new GoogleGenAI({ apiKey: env.GEMINI_API_KEY });
+    const uploadedFileNames: string[] = [];
 
+    try {
       const buildFallbackTranscriptPrompt = () => {
         if (orderedHistory.length === 0) return params.userMessage;
         const transcript = orderedHistory
@@ -643,6 +663,84 @@ export async function runCoachChatTurn(params: {
           .join('\n');
         return `Recent Conversation:\n${transcript}\n\nLatest User Message: ${params.userMessage}`;
       };
+
+      const buildInputPayload = async (
+        promptText: string,
+      ): Promise<string | CoachInputBlock[]> => {
+        if (!hasMedia) return promptText;
+
+        const parts: CoachInputBlock[] = [{ type: 'text', text: promptText }];
+        for (const att of attachments) {
+          if (
+            att.kind === 'image' &&
+            att.buffer.byteLength <= INLINE_IMAGE_MAX_BYTES
+          ) {
+            parts.push({
+              type: 'image',
+              data: att.buffer.toString('base64'),
+              mime_type: att.mimeType,
+            });
+            continue;
+          }
+
+          const blob = new Blob([new Uint8Array(att.buffer)], {
+            type: att.mimeType,
+          });
+          let uploaded = await withTimeout(
+            ai.files.upload({
+              file: blob,
+              config: {
+                mimeType: att.mimeType,
+                ...(att.fileName ? { displayName: att.fileName } : {}),
+              },
+            }),
+            COACH_MEDIA_CALL_TIMEOUT_MS,
+            'Gemini file upload',
+          );
+          const uploadedName = uploaded.name;
+          if (uploadedName) {
+            uploadedFileNames.push(uploadedName);
+          }
+
+          if (att.kind === 'video' && uploadedName) {
+            for (let poll = 0; poll < 15; poll++) {
+              const stateStr = String(uploaded.state || '').toUpperCase();
+              if (stateStr === 'ACTIVE') break;
+              if (stateStr === 'FAILED') {
+                throw new Error('Uploaded video processing failed in Gemini');
+              }
+              await new Promise((r) => setTimeout(r, 1200));
+              uploaded = await ai.files.get({ name: uploadedName });
+            }
+          }
+
+          if (!uploaded.uri) {
+            throw new Error('Gemini file upload did not return a URI');
+          }
+
+          if (att.kind === 'video') {
+            parts.push({
+              type: 'video',
+              uri: uploaded.uri,
+              mime_type: uploaded.mimeType || att.mimeType,
+            });
+          } else {
+            parts.push({
+              type: 'image',
+              uri: uploaded.uri,
+              mime_type: uploaded.mimeType || att.mimeType,
+            });
+          }
+        }
+        return parts;
+      };
+
+      const callTimeoutMs = hasMedia
+        ? COACH_MEDIA_CALL_TIMEOUT_MS
+        : COACH_CALL_TIMEOUT_MS;
+      const firstInput = await buildInputPayload(
+        prevInteractionId ? params.userMessage : buildFallbackTranscriptPrompt(),
+      );
 
       let interaction: GoogleGenAIInteraction;
       try {
@@ -653,29 +751,41 @@ export async function runCoachChatTurn(params: {
             generation_config: COACH_GENERATION_CONFIG,
             tools: COACH_TOOLS,
             ...(prevInteractionId
-              ? {
-                  previous_interaction_id: prevInteractionId,
-                  input: params.userMessage,
-                }
-              : {
-                  input: buildFallbackTranscriptPrompt(),
-                }),
+              ? { previous_interaction_id: prevInteractionId }
+              : {}),
+            input: firstInput,
           }),
-          COACH_CALL_TIMEOUT_MS,
+          callTimeoutMs,
           'Gemini interaction create',
         );
       } catch (err) {
         if (prevInteractionId) {
+          const retryInput = await buildInputPayload(
+            buildFallbackTranscriptPrompt(),
+          );
           interaction = await withTimeout(
             ai.interactions.create({
               model: COACH_MODEL,
               system_instruction: systemInstruction,
               generation_config: COACH_GENERATION_CONFIG,
               tools: COACH_TOOLS,
-              input: buildFallbackTranscriptPrompt(),
+              input: retryInput,
             }),
-            COACH_CALL_TIMEOUT_MS,
+            callTimeoutMs,
             'Gemini interaction retry',
+          );
+        } else if (hasMedia) {
+          usedModel = 'gemini-3.8-flash';
+          interaction = await withTimeout(
+            ai.interactions.create({
+              model: usedModel,
+              system_instruction: systemInstruction,
+              generation_config: COACH_GENERATION_CONFIG,
+              tools: COACH_TOOLS,
+              input: firstInput,
+            }),
+            callTimeoutMs,
+            'Gemini multimodal fallback model',
           );
         } else {
           throw err;
@@ -707,14 +817,14 @@ export async function runCoachChatTurn(params: {
 
         interaction = await withTimeout(
           ai.interactions.create({
-            model: COACH_MODEL,
+            model: usedModel,
             system_instruction: systemInstruction,
             generation_config: COACH_GENERATION_CONFIG,
             tools: COACH_TOOLS,
             previous_interaction_id: interaction.id,
             input: toolResults,
           }),
-          COACH_CALL_TIMEOUT_MS,
+          callTimeoutMs,
           'Gemini tool follow-up',
         );
       }
@@ -732,38 +842,52 @@ export async function runCoachChatTurn(params: {
       }
     } catch (err) {
       console.warn('[CoachService] Gemini Interactions call failed, using fallback:', err);
+    } finally {
+      for (const name of uploadedFileNames) {
+        await ai.files.delete({ name }).catch(() => {});
+      }
     }
   }
 
   if (!aiReply) {
-    aiReply = buildFallbackReply({
-      query: params.userMessage,
-      category,
-      name: userRow?.name || 'Champ',
-      unit: userUnit,
-      goal: userGoal,
-      experienceLevel: userExp,
-      daysPerWeek,
-      sessionDurationMinutes: sessionDuration,
-      gymName: gym.name,
-      injuries: activeJoints,
-      streakDays: currentStreakDays,
-      completedWorkouts: completedWorkoutsCount,
-      totalVolumeKg,
-      readinessScore,
-      bmi: latestBmi?.bmi ?? null,
-      bmiCategory: latestBmi?.category ?? null,
-      weightKg: latestBmi?.weight_kg ?? userRow?.weight_kg ?? null,
-      heightCm: latestBmi?.height_cm ?? userRow?.height_cm ?? null,
-      todayExercises:
-        targetRoutine?.exercises.map((e) => ({
-          name: e.name,
-          targetSets: e.targetSets,
-          targetReps: e.targetReps,
-          targetWeightKg: e.targetWeightKg,
-        })) || [],
-    });
+    if (hasMedia) {
+      aiReply =
+        'I received your media attachment, but live visual analysis requires the Gemini AI service to be active right now. Please try again in a moment.';
+    } else {
+      aiReply = buildFallbackReply({
+        query: params.userMessage,
+        category,
+        name: userRow?.name || 'Champ',
+        unit: userUnit,
+        goal: userGoal,
+        experienceLevel: userExp,
+        daysPerWeek,
+        sessionDurationMinutes: sessionDuration,
+        gymName: gym.name,
+        injuries: activeJoints,
+        streakDays: currentStreakDays,
+        completedWorkouts: completedWorkoutsCount,
+        totalVolumeKg,
+        readinessScore,
+        bmi: latestBmi?.bmi ?? null,
+        bmiCategory: latestBmi?.category ?? null,
+        weightKg: latestBmi?.weight_kg ?? userRow?.weight_kg ?? null,
+        heightCm: latestBmi?.height_cm ?? userRow?.height_cm ?? null,
+        todayExercises:
+          targetRoutine?.exercises.map((e) => ({
+            name: e.name,
+            targetSets: e.targetSets,
+            targetReps: e.targetReps,
+            targetWeightKg: e.targetWeightKg,
+          })) || [],
+      });
+    }
   }
+
+  const storedUserMessage =
+    hasMedia && !params.userMessage.startsWith('[Attached')
+      ? `[Attached ${attachments.map((a) => a.kind).join(', ')}] ${params.userMessage}`
+      : params.userMessage;
 
   const now = new Date();
   const [savedUserMsg, savedBrunoMsg] = await db
@@ -773,7 +897,7 @@ export async function runCoachChatTurn(params: {
         userId: params.userId,
         sessionId: chatSessionId,
         sender: 'user',
-        message: params.userMessage,
+        message: storedUserMessage,
         category: 'general',
         createdAt: now,
       },
@@ -801,7 +925,7 @@ export async function runCoachChatTurn(params: {
     brunoMessage: savedBrunoMsg,
     aiPowered,
     mode: aiPowered ? ('gemini_live' as const) : ('coach_rules' as const),
-    model: aiPowered ? COACH_MODEL : 'rule-engine',
+    model: aiPowered ? usedModel : 'rule-engine',
     actionsTaken: execCtx.actionsTaken,
     syncFlags: execCtx.syncFlags,
     updatedProgram,
