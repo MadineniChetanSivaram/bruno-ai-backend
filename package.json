@@ -32,12 +32,14 @@
     "fastify-plugin": "^6.0.0",
     "firebase-admin": "^14.6.0",
     "jsonwebtoken": "^9.0.2",
+    "nodemailer": "^10.6.6",
     "pg": "^8.16.3",
     "zod": "^3.24.2"
   },
   "devDependencies": {
     "@types/jsonwebtoken": "^9.0.10",
     "@types/node": "^22.13.10",
+    "@types/nodemailer": "^8.0.2",
     "@types/pg": "^8.15.5",
     "@typescript-eslint/parser": "^8.26.1",
     "drizzle-kit": "^0.31.4",

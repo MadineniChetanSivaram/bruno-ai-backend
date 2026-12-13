@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { and, desc, eq, isNull, sql } from 'drizzle-orm';
+import nodemailer from 'nodemailer';
 import { env } from '../config/env.js';
 import { db } from '../db/connection.js';
 import { notificationSettings, passwordResetOtps, users } from '../db/schema.js';
@@ -10,7 +11,26 @@ import { isExpoPushToken, sendFcmMulticast } from '../modules/notifications/fcm.
 
 const MAX_OTP_ATTEMPTS = 5;
 const RESEND_URL = 'https://api.resend.com/emails';
+const BREVO_URL = 'https://api.brevo.com/v3/smtp/email';
 const EXPO_PUSH_URL = 'https://exp.host/--/api/v2/push/send';
+
+export function isEmailDeliveryConfigured(cfg: {
+  RESEND_API_KEY?: string;
+  BREVO_API_KEY?: string;
+  SMTP_USER?: string;
+  SMTP_PASS?: string;
+} = env): boolean {
+  return Boolean(
+    cfg.RESEND_API_KEY?.trim() ||
+      cfg.BREVO_API_KEY?.trim() ||
+      (cfg.SMTP_USER?.trim() && cfg.SMTP_PASS?.trim()),
+  );
+}
+
+function extractEmailAddress(rawFrom: string): string {
+  const match = rawFrom.match(/<([^>]+)>/);
+  return (match?.[1] || rawFrom).trim();
+}
 
 export function normalizeEmail(rawEmail: string): string {
   return rawEmail.trim().toLowerCase();
@@ -37,11 +57,13 @@ async function sendOtpEmail(
   otp: string,
   expiryMinutes: number,
 ): Promise<boolean> {
-  if (!env.RESEND_API_KEY) {
+  if (!isEmailDeliveryConfigured()) {
     return false;
   }
 
   const greeting = recipientName ? `Hi ${recipientName},` : 'Hey Athlete,';
+  const subject = `${otp} is your Bruno AI password reset code`;
+  const text = `${greeting}\n\nYour Bruno AI Gym Buddy password reset code is: ${otp}\n\nIt expires in ${expiryMinutes} minutes.`;
   const html = `
     <div style="font-family:Inter,Segoe UI,Arial,sans-serif;max-width:480px;margin:0 auto;padding:24px;background:#fffaf5;border:1px solid #f2e4d8;border-radius:16px;color:#1f2937;">
       <div style="font-size:13px;font-weight:800;letter-spacing:0.8px;color:#f06a28;text-transform:uppercase;margin-bottom:8px;">Bruno AI Gym Buddy</div>
@@ -52,33 +74,95 @@ async function sendOtpEmail(
     </div>
   `.trim();
 
-  try {
-    const res = await fetch(RESEND_URL, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${env.RESEND_API_KEY}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        from: env.EMAIL_FROM,
-        to: [recipientEmail],
-        subject: `${otp} is your Bruno AI password reset code`,
+  // 1. Direct SMTP (e.g. free Gmail App Password via nodemailer, works to any recipient)
+  if (env.SMTP_USER && env.SMTP_PASS) {
+    try {
+      const transporter = nodemailer.createTransport({
+        host: env.SMTP_HOST,
+        port: env.SMTP_PORT,
+        secure: env.SMTP_SECURE,
+        auth: {
+          user: env.SMTP_USER,
+          pass: env.SMTP_PASS.replace(/\s+/g, ''),
+        },
+        connectionTimeout: 8000,
+        greetingTimeout: 8000,
+        socketTimeout: 10000,
+      });
+      const smtpFrom = env.SMTP_FROM || `Bruno AI <${env.SMTP_USER}>`;
+      await transporter.sendMail({
+        from: smtpFrom,
+        to: recipientEmail,
+        subject,
+        text,
         html,
-        text: `${greeting}\n\nYour Bruno AI Gym Buddy password reset code is: ${otp}\n\nIt expires in ${expiryMinutes} minutes.`,
-      }),
-      signal: AbortSignal.timeout(7000),
-    });
-
-    if (!res.ok) {
-      console.warn('[OtpService] Resend email delivery failed with status:', res.status);
-      return false;
+      });
+      return true;
+    } catch (err) {
+      console.warn('[OtpService] SMTP email delivery error:', err instanceof Error ? err.message : String(err));
     }
-
-    return true;
-  } catch (err) {
-    console.warn('[OtpService] Resend email delivery error:', err instanceof Error ? err.message : String(err));
-    return false;
   }
+
+  // 2. Brevo Transactional HTTPS API (works over port 443 with single verified Gmail sender)
+  if (env.BREVO_API_KEY) {
+    try {
+      const senderEmail = extractEmailAddress(
+        env.SMTP_FROM || env.SMTP_USER || env.EMAIL_FROM,
+      );
+      const res = await fetch(BREVO_URL, {
+        method: 'POST',
+        headers: {
+          'api-key': env.BREVO_API_KEY,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          sender: { name: 'Bruno AI', email: senderEmail },
+          to: [{ email: recipientEmail, ...(recipientName ? { name: recipientName } : {}) }],
+          subject,
+          htmlContent: html,
+          textContent: text,
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (res.ok) {
+        return true;
+      }
+      console.warn('[OtpService] Brevo email delivery failed with status:', res.status);
+    } catch (err) {
+      console.warn('[OtpService] Brevo email delivery error:', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // 3. Resend API (when using a verified domain on Resend)
+  if (env.RESEND_API_KEY) {
+    try {
+      const res = await fetch(RESEND_URL, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${env.RESEND_API_KEY}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          from: env.EMAIL_FROM,
+          to: [recipientEmail],
+          subject,
+          html,
+          text,
+        }),
+        signal: AbortSignal.timeout(7000),
+      });
+
+      if (res.ok) {
+        return true;
+      }
+      console.warn('[OtpService] Resend email delivery failed with status:', res.status);
+    } catch (err) {
+      console.warn('[OtpService] Resend email delivery error:', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  return false;
 }
 
 async function sendEphemeralPushOtp(
@@ -180,7 +264,7 @@ export async function requestPasswordResetOtp(rawEmail: string): Promise<Request
       accepted: true,
       emailSent: false,
       pushSent: false,
-      emailDeliveryConfigured: Boolean(env.RESEND_API_KEY),
+      emailDeliveryConfigured: isEmailDeliveryConfigured(),
       expiresInMinutes: env.OTP_EXPIRY_MINUTES,
     };
   }
@@ -226,7 +310,7 @@ export async function requestPasswordResetOtp(rawEmail: string): Promise<Request
     accepted: true,
     emailSent,
     pushSent,
-    emailDeliveryConfigured: Boolean(env.RESEND_API_KEY),
+    emailDeliveryConfigured: isEmailDeliveryConfigured(),
     expiresInMinutes: env.OTP_EXPIRY_MINUTES,
     ...(env.NODE_ENV !== 'production' ? { devOtp: otp } : {}),
   };
