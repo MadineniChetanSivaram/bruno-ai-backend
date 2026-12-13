@@ -16,8 +16,8 @@ import {
 } from './coach.service.js';
 
 const mediaItemSchema = z.object({
-  kind: z.enum(['image', 'video', 'audio']),
-  mimeType: z.string().trim().min(3).max(100),
+  kind: z.enum(['image', 'video', 'audio', 'document']),
+  mimeType: z.string().trim().min(3).max(120),
   data: z.string().min(1),
   fileName: z.string().trim().max(255).optional(),
 });
@@ -29,16 +29,47 @@ const chatSchema = z.object({
   media: z.array(mediaItemSchema).max(3).optional(),
 });
 
-function inferAttachmentKind(mimeType: string): 'image' | 'video' | 'audio' | null {
-  const lower = mimeType.toLowerCase();
+const SUPPORTED_DOC_MIME_PREFIXES = ['text/'];
+const SUPPORTED_DOC_EXACT_MIMES = new Set([
+  'application/pdf',
+  'application/json',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.ms-excel',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.ms-powerpoint',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'application/vnd.oasis.opendocument.text',
+  'application/vnd.oasis.opendocument.spreadsheet',
+  'application/vnd.oasis.opendocument.presentation',
+]);
+
+function inferAttachmentKind(
+  mimeType: string,
+  fileName?: string,
+): 'image' | 'video' | 'audio' | 'document' | null {
+  const lower = mimeType.toLowerCase().split(';')[0].trim();
   if (lower.startsWith('image/')) return 'image';
   if (lower.startsWith('video/')) return 'video';
   if (lower.startsWith('audio/')) return 'audio';
+  if (
+    SUPPORTED_DOC_MIME_PREFIXES.some((p) => lower.startsWith(p)) ||
+    SUPPORTED_DOC_EXACT_MIMES.has(lower)
+  ) {
+    return 'document';
+  }
+  const lowerName = (fileName || '').toLowerCase();
+  if (/\.(pdf|txt|md|csv|json|doc|docx|xls|xlsx|ppt|pptx)$/.test(lowerName)) {
+    return 'document';
+  }
+  if (/\.(mp4|mov|m4v|webm|avi|mkv|3gp)$/.test(lowerName)) return 'video';
+  if (/\.(jpg|jpeg|png|webp|heic|heif|gif)$/.test(lowerName)) return 'image';
+  if (/\.(m4a|mp3|wav|ogg|aac|webm)$/.test(lowerName)) return 'audio';
   return null;
 }
 
 const DEFAULT_MEDIA_PROMPT =
-  'Analyze this uploaded photo, video, or voice message and help me.';
+  'Analyze this uploaded photo, video, file, or voice message and help me.';
 
 const historyQuerySchema = z.object({
   sessionId: z.string().trim().min(1).max(128).optional(),
@@ -245,7 +276,7 @@ export async function coachRoutes(app: FastifyInstance): Promise<void> {
         for await (const part of request.parts()) {
           if (part.type === 'file') {
             const mime = (part.mimetype || '').toLowerCase();
-            const kind = inferAttachmentKind(mime);
+            const kind = inferAttachmentKind(mime, part.filename);
             if (!kind) {
               // Consume stream so request finishes cleanly
               await part.toBuffer();
@@ -254,16 +285,28 @@ export async function coachRoutes(app: FastifyInstance): Promise<void> {
                 .send(
                   fail(
                     'VALIDATION_ERROR',
-                    'Only image, video, and audio files are supported for AI analysis.',
+                    'Unsupported file format. Upload an image, video, audio clip, PDF, or text/spreadsheet document.',
                     [],
                   ),
                 );
             }
             const buffer = await part.toBuffer();
             if (buffer.byteLength > 0) {
+              const effectiveMime =
+                mime && mime !== 'application/octet-stream'
+                  ? mime
+                  : kind === 'document' && (part.filename || '').toLowerCase().endsWith('.pdf')
+                    ? 'application/pdf'
+                    : kind === 'document'
+                      ? 'text/plain'
+                      : kind === 'video'
+                        ? 'video/mp4'
+                        : kind === 'audio'
+                          ? 'audio/m4a'
+                          : 'image/jpeg';
               attachments.push({
                 kind,
-                mimeType: mime,
+                mimeType: effectiveMime,
                 buffer,
                 fileName: part.filename || undefined,
               });
