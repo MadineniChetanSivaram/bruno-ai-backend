@@ -19,7 +19,7 @@ import {
 export type CoachCategory = 'swap' | 'overload' | 'form' | 'recovery' | 'general';
 
 export interface CoachMediaAttachment {
-  kind: 'image' | 'video';
+  kind: 'image' | 'video' | 'audio';
   mimeType: string;
   buffer: Buffer;
   fileName?: string;
@@ -28,7 +28,8 @@ export interface CoachMediaAttachment {
 type CoachInputBlock =
   | { type: 'text'; text: string }
   | { type: 'image'; data?: string; uri?: string; mime_type: string }
-  | { type: 'video'; data?: string; uri?: string; mime_type: string };
+  | { type: 'video'; data?: string; uri?: string; mime_type: string }
+  | { type: 'audio'; data?: string; uri?: string; mime_type: string };
 
 export const COACH_MODEL = 'gemini-3.5-flash-lite';
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -617,7 +618,7 @@ export async function runCoachChatTurn(params: {
     `Current/Next Routine (${targetRoutine?.split_name || 'N/A'}): ${todayExercisesText}.`,
     'YOU HAVE FULL ACCESS TO THE APP VIA TOOLS: Change today/weekday routine & exercises in one step (set_day_workout_routine), inspect the program (get_program_overview), rebuild the full training program/goal/days/duration (regenerate_workout_program), rearrange Mon-Sun days (update_weekly_schedule), swap/add/edit sets-reps-weight-RPE/remove single exercises (swap_routine_exercise, add_exercise_to_routine, update_routine_exercise, remove_exercise_from_routine), calculate & log BMI + healthy range (calculate_and_log_bmi), run deep bodyweight + lifting weight PR/volume analysis (get_weight_and_bmi_analysis, get_overload_recommendations), update joint protections (update_joint_constraint), update diet plans (update_diet_plan), update profile (update_user_profile), manage gyms (manage_gym_profile), and manage notifications (manage_notifications).',
     'CRITICAL RULE FOR CHANGING TODAY OR ANY DAY ROUTINE: Whenever the user asks to change/replace/set today\'s routine (e.g., "change routine to pull", "make today pull day", "give me push workout today", or replacing a Rest Day with a workout), ALWAYS call "set_day_workout_routine" with day="today" and the requested splitType (+ optional exerciseQueries). Do NOT leave today scheduled as "rest" when they asked for a workout, and do NOT use multiple swap_routine_exercise calls to rebuild a whole split!',
-    'MULTIMODAL ANALYSIS (IMAGES & VIDEOS): When the user attaches an image or video (lifting form check, posture, gym equipment/machine, meal/food/nutrition label, or progress photo), inspect the visual evidence directly and thoroughly. For exercise form videos or photos: evaluate bar/limb path, joint alignment, depth/ROM, tempo, and safety risks, and recommend concrete technique cues or weight/swap adjustments (respecting active joint constraints). For gym equipment photos: identify the machine/gear and explain how to set it up or swap it into today\'s workout. For meals/labels: estimate protein, calories, and fit with their goal.',
+    'MULTIMODAL ANALYSIS (IMAGES, VIDEOS & VOICE): When the user attaches an image, video, or voice/audio message (lifting form clip, posture, gym equipment/machine, meal/nutrition label, progress photo, or spoken request), inspect or listen to it carefully. For exercise form videos or photos: evaluate bar/limb path, joint alignment, depth/ROM, tempo, and safety risks, and recommend concrete technique cues or weight/swap adjustments (respecting active joint constraints). For gym equipment photos: identify the machine/gear and explain how to set it up or swap it into today\'s workout. For voice notes: understand what the user said and respond directly (executing any requested plan, BMI, or schedule tool calls).',
     'Formatting rules: Match reply depth to the request — short natural reply for greetings (<20 words); concise actionable summary (<85 words) for normal actions; detailed structured bullets (<160 words) for multi-metric BMI/weight analyses, image/video form breakdowns, or full plan overviews. Always match the user unit preference (kg or lbs). Use clean "• " bullets instead of "*" or "-", and never output raw Markdown asterisks (** or *), backticks, or # headings.',
   ].join('\n');
 
@@ -672,14 +673,22 @@ export async function runCoachChatTurn(params: {
         const parts: CoachInputBlock[] = [{ type: 'text', text: promptText }];
         for (const att of attachments) {
           if (
-            att.kind === 'image' &&
+            (att.kind === 'image' || att.kind === 'audio') &&
             att.buffer.byteLength <= INLINE_IMAGE_MAX_BYTES
           ) {
-            parts.push({
-              type: 'image',
-              data: att.buffer.toString('base64'),
-              mime_type: att.mimeType,
-            });
+            parts.push(
+              att.kind === 'audio'
+                ? {
+                    type: 'audio',
+                    data: att.buffer.toString('base64'),
+                    mime_type: att.mimeType,
+                  }
+                : {
+                    type: 'image',
+                    data: att.buffer.toString('base64'),
+                    mime_type: att.mimeType,
+                  },
+            );
             continue;
           }
 
@@ -721,6 +730,12 @@ export async function runCoachChatTurn(params: {
           if (att.kind === 'video') {
             parts.push({
               type: 'video',
+              uri: uploaded.uri,
+              mime_type: uploaded.mimeType || att.mimeType,
+            });
+          } else if (att.kind === 'audio') {
+            parts.push({
+              type: 'audio',
               uri: uploaded.uri,
               mime_type: uploaded.mimeType || att.mimeType,
             });

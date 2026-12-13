@@ -16,7 +16,7 @@ import {
 } from './coach.service.js';
 
 const mediaItemSchema = z.object({
-  kind: z.enum(['image', 'video']),
+  kind: z.enum(['image', 'video', 'audio']),
   mimeType: z.string().trim().min(3).max(100),
   data: z.string().min(1),
   fileName: z.string().trim().max(255).optional(),
@@ -29,15 +29,16 @@ const chatSchema = z.object({
   media: z.array(mediaItemSchema).max(3).optional(),
 });
 
-function inferAttachmentKind(mimeType: string): 'image' | 'video' | null {
+function inferAttachmentKind(mimeType: string): 'image' | 'video' | 'audio' | null {
   const lower = mimeType.toLowerCase();
   if (lower.startsWith('image/')) return 'image';
   if (lower.startsWith('video/')) return 'video';
+  if (lower.startsWith('audio/')) return 'audio';
   return null;
 }
 
 const DEFAULT_MEDIA_PROMPT =
-  'Analyze this image/video and give me specific gym coaching feedback.';
+  'Analyze this uploaded photo, video, or voice message and help me.';
 
 const historyQuerySchema = z.object({
   sessionId: z.string().trim().min(1).max(128).optional(),
@@ -253,7 +254,7 @@ export async function coachRoutes(app: FastifyInstance): Promise<void> {
                 .send(
                   fail(
                     'VALIDATION_ERROR',
-                    'Only image and video files are supported for AI analysis.',
+                    'Only image, video, and audio files are supported for AI analysis.',
                     [],
                   ),
                 );
