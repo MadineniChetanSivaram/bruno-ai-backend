@@ -56,6 +56,11 @@ const completeRoutineSchema = z.object({
   rpe: z.coerce.number().min(1).max(10).default(8),
   jointSoreness: z.enum(['none', 'mild', 'moderate', 'severe']).default('none'),
   notes: z.string().max(1000).optional(),
+  completedDate: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, 'completedDate must be YYYY-MM-DD')
+    .optional(),
+  completedAt: z.string().datetime().optional(),
   completedExercisesData: z
     .array(
       z.object({
@@ -66,6 +71,26 @@ const completeRoutineSchema = z.object({
     )
     .optional(),
 });
+
+function resolveTargetCompletedAt(
+  now: Date,
+  completedDate?: string,
+  completedAt?: string,
+): Date {
+  if (completedAt) {
+    const parsed = new Date(completedAt);
+    if (!Number.isNaN(parsed.getTime()) && parsed.getTime() <= now.getTime() + 86400_000) {
+      return parsed;
+    }
+  }
+  if (completedDate) {
+    const parsed = new Date(`${completedDate}T12:00:00.000Z`);
+    if (!Number.isNaN(parsed.getTime()) && parsed.getTime() <= now.getTime() + 86400_000) {
+      return parsed;
+    }
+  }
+  return now;
+}
 
 function normalizeSoreness(
   raw: 'none' | 'mild' | 'moderate' | 'severe' | number | null | undefined,
@@ -501,6 +526,13 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
         .where(eq(routineExercises.routineId, routine.id));
 
       const now = new Date();
+      const targetCompletedAt = resolveTargetCompletedAt(
+        now,
+        parsedBody.data.completedDate,
+        parsedBody.data.completedAt,
+      );
+      const isBackdatedCompletion =
+        targetCompletedAt.toISOString().slice(0, 10) !== now.toISOString().slice(0, 10);
       let totalVolumeKg = 0;
       let totalReps = 0;
 
@@ -553,17 +585,19 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
         }
       }
 
-      await db
-        .update(routines)
-        .set({
-          isCompleted: true,
-          completedAt: now,
-          userRpeRating: parsedBody.data.rpe,
-          jointSoreness: parsedBody.data.jointSoreness,
-          sessionNotes: parsedBody.data.notes ?? null,
-          updatedAt: now,
-        })
-        .where(eq(routines.id, routine.id));
+      if (!isBackdatedCompletion || !routine.isCompleted) {
+        await db
+          .update(routines)
+          .set({
+            isCompleted: true,
+            completedAt: targetCompletedAt,
+            userRpeRating: parsedBody.data.rpe,
+            jointSoreness: parsedBody.data.jointSoreness,
+            sessionNotes: parsedBody.data.notes ?? null,
+            updatedAt: now,
+          })
+          .where(eq(routines.id, routine.id));
+      }
 
       const [session] = await db
         .insert(workoutSessions)
@@ -574,8 +608,8 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
           splitName: routine.splitName,
           splitCategory: routine.splitCategory,
           status: 'completed',
-          startedAt: now,
-          completedAt: now,
+          startedAt: targetCompletedAt,
+          completedAt: targetCompletedAt,
           durationMinutes: routine.estimatedDurationMin,
           totalVolumeKg: Math.round(totalVolumeKg),
           totalReps,
@@ -591,7 +625,7 @@ export async function sessionsRoutes(app: FastifyInstance): Promise<void> {
             sessionId: session.id,
             ...s,
             isCompleted: true,
-            completedAt: now,
+            completedAt: targetCompletedAt,
           })),
         );
       }
