@@ -7,7 +7,9 @@ import {
   exercises,
   gymProfiles,
   notifications,
+  programs,
   routineExercises,
+  routines,
   sessionSets,
   users,
   workoutSessions,
@@ -38,9 +40,75 @@ import {
   generateProgramForUser,
   getActiveProgramForUser,
   getUserActiveGymAndConstraints,
+  hydrateProgram,
   type ProgramHydrated,
   setDayRoutineForUser,
 } from '../programs/programs.service.js';
+
+export type AiClientAction =
+  | {
+      type: 'navigate_tab';
+      tab: 'today' | 'plan' | 'ai' | 'stats' | 'profile';
+      profileSheet?: 'account' | 'bmi' | 'schedule' | 'injuries' | 'reminders' | 'units' | null;
+    }
+  | { type: 'set_theme'; mode: 'light' | 'dark' | 'toggle' }
+  | { type: 'set_sound'; enabled: boolean }
+  | { type: 'set_notif_sound'; enabled: boolean }
+  | { type: 'set_unit'; unit: 'kg' | 'lbs' }
+  | { type: 'notifications_ui'; mode: 'open_inbox' | 'close_inbox' | 'test_notification' }
+  | { type: 'select_calendar_day'; day?: string; resetWeek?: boolean }
+  | {
+      type: 'workout_ui';
+      mode:
+        | 'start_workout'
+        | 'open_exercises_list'
+        | 'open_swap_modal'
+        | 'open_add_exercise_modal'
+        | 'open_split_picker';
+      day?: string;
+      exerciseName?: string;
+    }
+  | {
+      type: 'complete_workout';
+      date?: string;
+      rpe?: number;
+      jointSoreness?: 'none' | 'mild' | 'moderate' | 'severe';
+      triggerCelebration?: boolean;
+    }
+  | {
+      type: 'plan_ui';
+      mode: 'share_plan' | 'open_day_modal' | 'open_exercise_library';
+      day?: string;
+    }
+  | {
+      type: 'stats_ui';
+      split?: 'push' | 'pull' | 'legs';
+      muscle?: string;
+      weekMode?: 'this_week' | 'all_week';
+      day?: string;
+    }
+  | {
+      type: 'account_ui';
+      mode:
+        | 'open_login'
+        | 'open_register'
+        | 'upload_photo_gallery'
+        | 'upload_photo_camera'
+        | 'sync_now'
+        | 'logout'
+        | 'open_onboarding';
+    }
+  | {
+      type: 'coach_ui';
+      mode:
+        | 'new_chat'
+        | 'open_history'
+        | 'clear_history'
+        | 'open_camera'
+        | 'open_photos'
+        | 'open_files'
+        | 'start_voice_note';
+    };
 
 export const VALID_JOINTS = new Set([
   'lower_back',
@@ -118,6 +186,7 @@ export interface CoachExecutionContext {
   targetRoutineId: string | null;
   updatedWeeklySchedule: Record<number, string> | null;
   actionsTaken: string[];
+  clientActions: AiClientAction[];
   programMutated: boolean;
   syncFlags: CoachSyncFlags;
 }
@@ -541,6 +610,126 @@ export const COACH_TOOLS = [
     parameters: {
       type: 'object',
       properties: {},
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'complete_workout_session',
+    description:
+      'Complete or finish a workout session (marking all exercises completed, logging sets & volume in the database, updating calendar consistency, and showing the completion celebration) for today, yesterday, or a YYYY-MM-DD date.',
+    parameters: {
+      type: 'object',
+      properties: {
+        date: {
+          type: 'string',
+          description:
+            'Optional date: "today" (default), "yesterday", weekday name ("monday".."sunday"), or "YYYY-MM-DD".',
+        },
+        routineQuery: {
+          type: 'string',
+          description: 'Optional split/routine name (e.g. "Push", "Pull", "Legs").',
+        },
+        rpe: {
+          type: 'number',
+          description: 'Session RPE from 1 to 10 (default 8).',
+        },
+        jointSoreness: {
+          type: 'string',
+          enum: ['none', 'mild', 'moderate', 'severe'],
+          description: 'Joint soreness reported after workout (default "none").',
+        },
+        triggerCelebration: {
+          type: 'boolean',
+          description: 'Whether to show the workout celebration modal (default true).',
+        },
+      },
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'control_app_ui',
+    description:
+      'Control ANY UI button, screen, modal, sheet, toggle, calendar day, workout launch, stats filter, account action, share sheet, camera/media picker, or chat action inside the mobile app.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: [
+            'navigate_tab',
+            'set_theme',
+            'set_sound',
+            'set_notif_sound',
+            'set_unit',
+            'notifications_ui',
+            'select_calendar_day',
+            'workout_ui',
+            'plan_ui',
+            'stats_ui',
+            'account_ui',
+            'coach_ui',
+          ],
+          description: 'Category of UI button/action to perform in the app.',
+        },
+        tab: {
+          type: 'string',
+          enum: ['today', 'plan', 'ai', 'stats', 'profile'],
+          description: 'Target tab for navigate_tab.',
+        },
+        profileSheet: {
+          type: 'string',
+          enum: ['account', 'bmi', 'schedule', 'injuries', 'reminders', 'units'],
+          description: 'Optional Profile bottom sheet to open when navigating to profile.',
+        },
+        themeMode: {
+          type: 'string',
+          enum: ['light', 'dark', 'toggle'],
+          description: 'Theme mode for set_theme.',
+        },
+        enabled: {
+          type: 'boolean',
+          description: 'Boolean toggle value for set_sound or set_notif_sound.',
+        },
+        unit: {
+          type: 'string',
+          enum: ['kg', 'lbs'],
+          description: 'Weight unit for set_unit.',
+        },
+        mode: {
+          type: 'string',
+          description:
+            'Sub-mode depending on action: notifications_ui(open_inbox|close_inbox|test_notification), workout_ui(start_workout|open_exercises_list|open_swap_modal|open_add_exercise_modal|open_split_picker), plan_ui(share_plan|open_day_modal|open_exercise_library), account_ui(open_login|open_register|upload_photo_gallery|upload_photo_camera|sync_now|logout|open_onboarding), coach_ui(new_chat|open_history|clear_history|open_camera|open_photos|open_files|start_voice_note).',
+        },
+        day: {
+          type: 'string',
+          description:
+            'Day filter or date: "today", "yesterday", "tomorrow", "monday".."sunday", or "YYYY-MM-DD".',
+        },
+        resetWeek: {
+          type: 'boolean',
+          description: 'Reset Home calendar back to current week ("Back to Today").',
+        },
+        exerciseName: {
+          type: 'string',
+          description: 'Exercise name for workout_ui start_workout or open_swap_modal.',
+        },
+        split: {
+          type: 'string',
+          enum: ['push', 'pull', 'legs'],
+          description: 'Split filter for stats_ui.',
+        },
+        muscle: {
+          type: 'string',
+          description:
+            'Muscle group filter for stats_ui (chest, lats, shoulders, biceps, triceps, traps, forearms, abs, quads, hamstrings, glutes, calves, or "all").',
+        },
+        weekMode: {
+          type: 'string',
+          enum: ['this_week', 'all_week'],
+          description: 'Time filter for stats_ui.',
+        },
+      },
+      required: ['action'],
     },
   },
 ];
@@ -1512,10 +1701,12 @@ export async function executeCoachTool(
     if (args.unit === 'kg' || args.unit === 'lbs') {
       updates.unit = args.unit;
       changes.push(`unit=${args.unit}`);
+      ctx.clientActions.push({ type: 'set_unit', unit: args.unit });
     }
     if (typeof args.soundEnabled === 'boolean') {
       updates.soundEnabled = args.soundEnabled;
       changes.push(`sounds=${args.soundEnabled ? 'on' : 'muted'}`);
+      ctx.clientActions.push({ type: 'set_sound', enabled: args.soundEnabled });
     }
     if (typeof args.goal === 'string' && VALID_GOALS.has(args.goal)) {
       updates.goal = args.goal as 'strength' | 'muscle' | 'fitness' | 'recomp';
@@ -1720,6 +1911,345 @@ export async function executeCoachTool(
         })),
       })),
     };
+  }
+
+  if (toolName === 'complete_workout_session') {
+    const routineQuery = typeof args.routineQuery === 'string' ? args.routineQuery : undefined;
+    const routine = await resolveTargetRoutine(ctx, routineQuery);
+    if (!routine) return { error: 'No active workout routine found to complete.' };
+
+    const rawDate = typeof args.date === 'string' ? args.date.trim().toLowerCase() : 'today';
+    const now = new Date();
+    const resolveDateIso = (): { dateKey: string; completedAt: Date } => {
+      if (/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
+        const parsed = new Date(`${rawDate}T12:00:00.000Z`);
+        if (!Number.isNaN(parsed.getTime()) && parsed.getTime() <= now.getTime() + 86_400_000) {
+          return { dateKey: rawDate, completedAt: parsed };
+        }
+      }
+      if (rawDate === 'yesterday') {
+        const d = new Date(now);
+        d.setDate(d.getDate() - 1);
+        return { dateKey: d.toISOString().slice(0, 10), completedAt: d };
+      }
+      const mappedIdx = DAY_INDEX_MAP[rawDate];
+      if (mappedIdx !== undefined) {
+        const currentDow = (now.getDay() + 6) % 7;
+        const diff = mappedIdx - currentDow;
+        const d = new Date(now);
+        d.setDate(d.getDate() + (diff > 0 ? diff - 7 : diff));
+        return { dateKey: d.toISOString().slice(0, 10), completedAt: d };
+      }
+      return { dateKey: now.toISOString().slice(0, 10), completedAt: now };
+    };
+
+    const { dateKey, completedAt } = resolveDateIso();
+    const rpe =
+      typeof args.rpe === 'number' ? Math.max(1, Math.min(10, Number(args.rpe.toFixed(1)))) : 8;
+    const validSoreness = new Set(['none', 'mild', 'moderate', 'severe']);
+    const jointSoreness =
+      typeof args.jointSoreness === 'string' && validSoreness.has(args.jointSoreness)
+        ? (args.jointSoreness as 'none' | 'mild' | 'moderate' | 'severe')
+        : 'none';
+    const triggerCelebration = args.triggerCelebration !== false;
+
+    const todayKey = now.toISOString().slice(0, 10);
+    const isBackdated = dateKey < todayKey;
+    let totalVolumeKg = 0;
+    let totalReps = 0;
+    const setsToInsert: Array<{
+      routineExerciseId: string;
+      exerciseId: string;
+      exerciseName: string;
+      primaryMuscleGroup: string;
+      setNumber: number;
+      reps: number;
+      weightKg: number;
+      rpe: number;
+    }> = [];
+
+    for (const rx of routine.exercises) {
+      const reps = rx.actualRepsAchieved ?? parseUpperRepBound(rx.targetReps);
+      const weightKg = rx.actualWeightKg ?? rx.targetWeightKg;
+      await db
+        .update(routineExercises)
+        .set({
+          isCompleted: true,
+          actualRepsAchieved: reps,
+          actualWeightKg: weightKg,
+          updatedAt: now,
+        })
+        .where(eq(routineExercises.id, rx.id));
+
+      totalVolumeKg += rx.targetSets * reps * weightKg;
+      totalReps += rx.targetSets * reps;
+      for (let s = 1; s <= rx.targetSets; s++) {
+        setsToInsert.push({
+          routineExerciseId: rx.id,
+          exerciseId: rx.exerciseId,
+          exerciseName: rx.name,
+          primaryMuscleGroup: rx.primaryMuscle,
+          setNumber: s,
+          reps,
+          weightKg,
+          rpe,
+        });
+      }
+    }
+
+    if (!isBackdated || !routine.isCompleted) {
+      await db
+        .update(routines)
+        .set({
+          isCompleted: true,
+          completedAt,
+          userRpeRating: rpe,
+          jointSoreness,
+          updatedAt: now,
+        })
+        .where(eq(routines.id, routine.id));
+    }
+
+    const [createdSession] = await db
+      .insert(workoutSessions)
+      .values({
+        userId: ctx.userId,
+        programId: ctx.activeProgram?.id ?? null,
+        routineId: routine.id,
+        splitName: routine.splitName,
+        splitCategory: routine.splitCategory,
+        status: 'completed',
+        startedAt: completedAt,
+        completedAt,
+        durationMinutes: routine.estimatedDurationMin,
+        totalVolumeKg: Math.round(totalVolumeKg),
+        totalReps,
+        perceivedRpe: rpe,
+        jointSoreness,
+      })
+      .returning();
+
+    if (setsToInsert.length > 0 && createdSession) {
+      await db.insert(sessionSets).values(
+        setsToInsert.map((s) => ({
+          sessionId: createdSession.id,
+          ...s,
+          isCompleted: true,
+          completedAt,
+        })),
+      );
+    }
+
+    if (jointSoreness === 'severe' && ctx.activeProgram) {
+      await db
+        .update(programs)
+        .set({ isDeloadWeek: true, updatedAt: now })
+        .where(eq(programs.id, ctx.activeProgram.id));
+    }
+
+    ctx.programMutated = true;
+    ctx.activeProgramLoaded = false;
+    ctx.syncFlags.programUpdated = true;
+    ctx.syncFlags.notificationsUpdated = true;
+    ctx.actionsTaken.push(`Completed ${routine.splitName} (${dateKey})`);
+    ctx.clientActions.push({
+      type: 'complete_workout',
+      date: dateKey,
+      rpe,
+      jointSoreness,
+      triggerCelebration,
+    });
+
+    return {
+      success: true,
+      routineName: routine.splitName,
+      date: dateKey,
+      totalVolumeKg: Math.round(totalVolumeKg),
+      totalReps,
+      rpe,
+      jointSoreness,
+    };
+  }
+
+  if (toolName === 'control_app_ui') {
+    const actionType = String(args.action || '').trim();
+    const mode = typeof args.mode === 'string' ? args.mode.trim() : '';
+
+    if (actionType === 'navigate_tab') {
+      const validTabs = new Set(['today', 'plan', 'ai', 'stats', 'profile']);
+      const tab = validTabs.has(String(args.tab))
+        ? (String(args.tab) as 'today' | 'plan' | 'ai' | 'stats' | 'profile')
+        : 'today';
+      const validSheets = new Set(['account', 'bmi', 'schedule', 'injuries', 'reminders', 'units']);
+      const profileSheet = validSheets.has(String(args.profileSheet))
+        ? (String(args.profileSheet) as
+            | 'account'
+            | 'bmi'
+            | 'schedule'
+            | 'injuries'
+            | 'reminders'
+            | 'units')
+        : null;
+      ctx.clientActions.push({ type: 'navigate_tab', tab, profileSheet });
+      const label = profileSheet ? `${tab} → ${profileSheet}` : tab;
+      ctx.actionsTaken.push(`Opened ${label}`);
+      return { success: true, navigatedTo: tab, profileSheet };
+    }
+
+    if (actionType === 'set_theme') {
+      const themeMode =
+        args.themeMode === 'dark' || args.themeMode === 'light' ? args.themeMode : 'toggle';
+      ctx.clientActions.push({ type: 'set_theme', mode: themeMode });
+      ctx.actionsTaken.push(`Theme: ${themeMode}`);
+      return { success: true, themeMode };
+    }
+
+    if (actionType === 'set_sound') {
+      const enabled = typeof args.enabled === 'boolean' ? args.enabled : true;
+      await db
+        .update(users)
+        .set({ soundEnabled: enabled, updatedAt: new Date() })
+        .where(eq(users.id, ctx.userId));
+      ctx.syncFlags.profileUpdated = true;
+      ctx.clientActions.push({ type: 'set_sound', enabled });
+      ctx.actionsTaken.push(`Sound effects ${enabled ? 'enabled' : 'muted'}`);
+      return { success: true, soundEnabled: enabled };
+    }
+
+    if (actionType === 'set_notif_sound') {
+      const enabled = typeof args.enabled === 'boolean' ? args.enabled : true;
+      ctx.clientActions.push({ type: 'set_notif_sound', enabled });
+      ctx.actionsTaken.push(`Notification sound ${enabled ? 'enabled' : 'muted'}`);
+      return { success: true, notificationSoundEnabled: enabled };
+    }
+
+    if (actionType === 'set_unit') {
+      const unit: 'kg' | 'lbs' = args.unit === 'lbs' ? 'lbs' : 'kg';
+      await db
+        .update(users)
+        .set({ unit, updatedAt: new Date() })
+        .where(eq(users.id, ctx.userId));
+      ctx.syncFlags.profileUpdated = true;
+      ctx.clientActions.push({ type: 'set_unit', unit });
+      ctx.actionsTaken.push(`Weight units set to ${unit.toUpperCase()}`);
+      return { success: true, unit };
+    }
+
+    if (actionType === 'notifications_ui') {
+      const notifMode =
+        mode === 'close_inbox' || mode === 'test_notification' ? mode : 'open_inbox';
+      ctx.clientActions.push({ type: 'notifications_ui', mode: notifMode });
+      ctx.actionsTaken.push(`Notifications UI: ${notifMode.replace(/_/g, ' ')}`);
+      return { success: true, mode: notifMode };
+    }
+
+    if (actionType === 'select_calendar_day') {
+      const day = typeof args.day === 'string' ? args.day : undefined;
+      const resetWeek = args.resetWeek === true;
+      ctx.clientActions.push({ type: 'select_calendar_day', day, resetWeek });
+      ctx.actionsTaken.push(resetWeek ? 'Returned calendar to Today' : `Selected calendar day: ${day || 'today'}`);
+      return { success: true, day: day || 'today', resetWeek };
+    }
+
+    if (actionType === 'workout_ui') {
+      const validWorkoutModes = new Set([
+        'start_workout',
+        'open_exercises_list',
+        'open_swap_modal',
+        'open_add_exercise_modal',
+        'open_split_picker',
+      ]);
+      const workoutMode = validWorkoutModes.has(mode)
+        ? (mode as
+            | 'start_workout'
+            | 'open_exercises_list'
+            | 'open_swap_modal'
+            | 'open_add_exercise_modal'
+            | 'open_split_picker')
+        : 'start_workout';
+      const day = typeof args.day === 'string' ? args.day : undefined;
+      const exerciseName = typeof args.exerciseName === 'string' ? args.exerciseName : undefined;
+      ctx.clientActions.push({ type: 'workout_ui', mode: workoutMode, day, exerciseName });
+      ctx.actionsTaken.push(`Workout action: ${workoutMode.replace(/_/g, ' ')}`);
+      return { success: true, mode: workoutMode, day, exerciseName };
+    }
+
+    if (actionType === 'plan_ui') {
+      const validPlanModes = new Set(['share_plan', 'open_day_modal', 'open_exercise_library']);
+      const planMode = validPlanModes.has(mode)
+        ? (mode as 'share_plan' | 'open_day_modal' | 'open_exercise_library')
+        : 'share_plan';
+      const day = typeof args.day === 'string' ? args.day : undefined;
+      ctx.clientActions.push({ type: 'plan_ui', mode: planMode, day });
+      ctx.actionsTaken.push(`Plan action: ${planMode.replace(/_/g, ' ')}`);
+      return { success: true, mode: planMode, day };
+    }
+
+    if (actionType === 'stats_ui') {
+      const split =
+        args.split === 'push' || args.split === 'pull' || args.split === 'legs'
+          ? args.split
+          : undefined;
+      const muscle = typeof args.muscle === 'string' ? args.muscle.toLowerCase() : undefined;
+      const weekMode =
+        args.weekMode === 'this_week' || args.weekMode === 'all_week' ? args.weekMode : undefined;
+      const day = typeof args.day === 'string' ? args.day : undefined;
+      ctx.clientActions.push({ type: 'stats_ui', split, muscle, weekMode, day });
+      ctx.actionsTaken.push('Updated Stats filters');
+      return { success: true, split, muscle, weekMode, day };
+    }
+
+    if (actionType === 'account_ui') {
+      const validAcctModes = new Set([
+        'open_login',
+        'open_register',
+        'upload_photo_gallery',
+        'upload_photo_camera',
+        'sync_now',
+        'logout',
+        'open_onboarding',
+      ]);
+      const acctMode = validAcctModes.has(mode)
+        ? (mode as
+            | 'open_login'
+            | 'open_register'
+            | 'upload_photo_gallery'
+            | 'upload_photo_camera'
+            | 'sync_now'
+            | 'logout'
+            | 'open_onboarding')
+        : 'sync_now';
+      ctx.clientActions.push({ type: 'account_ui', mode: acctMode });
+      ctx.actionsTaken.push(`Account action: ${acctMode.replace(/_/g, ' ')}`);
+      return { success: true, mode: acctMode };
+    }
+
+    if (actionType === 'coach_ui') {
+      const validCoachModes = new Set([
+        'new_chat',
+        'open_history',
+        'clear_history',
+        'open_camera',
+        'open_photos',
+        'open_files',
+        'start_voice_note',
+      ]);
+      const coachMode = validCoachModes.has(mode)
+        ? (mode as
+            | 'new_chat'
+            | 'open_history'
+            | 'clear_history'
+            | 'open_camera'
+            | 'open_photos'
+            | 'open_files'
+            | 'start_voice_note')
+        : 'open_history';
+      ctx.clientActions.push({ type: 'coach_ui', mode: coachMode });
+      ctx.actionsTaken.push(`Coach action: ${coachMode.replace(/_/g, ' ')}`);
+      return { success: true, mode: coachMode };
+    }
+
+    return { error: `Unsupported UI action "${actionType}".` };
   }
 
   return { error: `Unknown tool "${toolName}".` };

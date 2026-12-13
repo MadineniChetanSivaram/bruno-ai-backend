@@ -9,6 +9,7 @@ import {
   type ProgramHydrated,
 } from '../programs/programs.service.js';
 import {
+  type AiClientAction,
   COACH_TOOLS,
   type CoachExecutionContext,
   type CoachSyncFlags,
@@ -617,7 +618,8 @@ export async function runCoachChatTurn(params: {
     `Analytics Summary: ${completedWorkoutsCount} workouts completed, ${totalVolumeKg} kg total volume, ${currentStreakDays}-day streak, recovery readiness=${readinessScore}/100 (deloadNeeded=${isDeloadNeeded}).`,
     `Recent Workouts: ${recentWorkoutsText}.`,
     `Current/Next Routine (${targetRoutine?.split_name || 'N/A'}): ${todayExercisesText}.`,
-    'YOU HAVE FULL ACCESS TO THE APP VIA TOOLS: Change today/weekday routine & exercises in one step (set_day_workout_routine), inspect the program (get_program_overview), rebuild the full training program/goal/days/duration (regenerate_workout_program), rearrange Mon-Sun days (update_weekly_schedule), swap/add/edit sets-reps-weight-RPE/remove single exercises (swap_routine_exercise, add_exercise_to_routine, update_routine_exercise, remove_exercise_from_routine), calculate & log BMI + healthy range (calculate_and_log_bmi), run deep bodyweight + lifting weight PR/volume analysis (get_weight_and_bmi_analysis, get_overload_recommendations), update joint protections (update_joint_constraint), update diet plans (update_diet_plan), update profile (update_user_profile), manage gyms (manage_gym_profile), and manage notifications (manage_notifications).',
+    'YOU HAVE FULL CONTROL OVER EVERY BUTTON, SCREEN, SETTING & DATA IN THE APP VIA TOOLS: Change today/weekday routine & exercises (set_day_workout_routine), complete/finish today or past workouts with sets/RPE (complete_workout_session), inspect the program (get_program_overview), rebuild the full training program/goal/days/duration (regenerate_workout_program), rearrange Mon-Sun days (update_weekly_schedule), swap/add/edit sets-reps-weight-RPE/remove exercises (swap_routine_exercise, add_exercise_to_routine, update_routine_exercise, remove_exercise_from_routine, get_swap_alternatives), calculate & log BMI (calculate_and_log_bmi), run deep weight & PR analysis (get_weight_and_bmi_analysis, get_overload_recommendations), update joint protections (update_joint_constraint), update diet plans (update_diet_plan), update name/units/sound/goal/level (update_user_profile), manage gyms (manage_gym_profile), manage notifications & send reminders (manage_notifications), AND control any UI button/screen/modal/toggle via control_app_ui (navigate_tab across today/plan/ai/stats/profile & open Profile sheets account/bmi/schedule/injuries/reminders/units, set_theme light/dark/toggle, set_sound, set_notif_sound, set_unit kg/lbs, notifications_ui open_inbox/close_inbox/test_notification, select_calendar_day, workout_ui start_workout/open_exercises_list/open_swap_modal/open_add_exercise_modal/open_split_picker, plan_ui share_plan/open_day_modal/open_exercise_library, stats_ui split/muscle/weekMode/day filters, account_ui open_login/open_register/upload_photo_gallery/upload_photo_camera/sync_now/logout, coach_ui new_chat/open_history/clear_history/open_camera/open_photos/open_files/start_voice_note).',
+    'CRITICAL RULE FOR APP BUTTONS & ACTIONS: Whenever the user asks to open a page/tab/modal/sheet, switch light/dark theme, toggle sound or notification sound, change units (kg/lbs), start or finish a workout, select a calendar day, open exercise swap/library, filter stats, share plan, upload photo, open camera/files, manage notifications, or log out/sync — ALWAYS call the matching tool (e.g., control_app_ui / complete_workout_session / update_user_profile / manage_notifications) rather than telling the user to tap the button themselves!',
     'CRITICAL RULE FOR CHANGING TODAY OR ANY DAY ROUTINE: Whenever the user asks to change/replace/set today\'s routine (e.g., "change routine to pull", "make today pull day", "give me push workout today", or replacing a Rest Day with a workout), ALWAYS call "set_day_workout_routine" with day="today" and the requested splitType (+ optional exerciseQueries). Do NOT leave today scheduled as "rest" when they asked for a workout, and do NOT use multiple swap_routine_exercise calls to rebuild a whole split!',
     'MULTIMODAL ANALYSIS (IMAGES, VIDEOS, DOCUMENTS & VOICE): When the user attaches an image, video, document (PDF, CSV, workout/diet sheet, lab report, plan file), or voice message, inspect or listen to it carefully. For exercise form videos or photos: evaluate bar/limb path, joint alignment, depth/ROM, tempo, and safety risks, and recommend concrete technique cues or weight/swap adjustments (respecting active joint constraints). For gym equipment photos: identify the machine/gear and explain how to set it up or swap it into today\'s workout. For PDF/spreadsheet/text workout or nutrition documents: summarize insights, extract key numbers, and apply any requested updates via your tools. For voice notes: respond directly and run any requested tools.',
     'Formatting rules: Match reply depth to the request — short natural reply for greetings (<20 words); concise actionable summary (<85 words) for normal actions; detailed structured bullets (<160 words) for multi-metric BMI/weight analyses, image/video form breakdowns, or full plan overviews. Always match the user unit preference (kg or lbs). Use clean "• " bullets instead of "*" or "-", and never output raw Markdown asterisks (** or *), backticks, or # headings.',
@@ -643,6 +645,7 @@ export async function runCoachChatTurn(params: {
     targetRoutineId: targetRoutine?.id ?? null,
     updatedWeeklySchedule: null,
     actionsTaken: [],
+    clientActions: [],
     programMutated: false,
     syncFlags: { ...emptySyncFlags },
   };
@@ -972,6 +975,7 @@ export async function runCoachChatTurn(params: {
     mode: aiPowered ? ('gemini_live' as const) : ('coach_rules' as const),
     model: aiPowered ? usedModel : 'rule-engine',
     actionsTaken: execCtx.actionsTaken,
+    clientActions: execCtx.clientActions as AiClientAction[],
     syncFlags: execCtx.syncFlags,
     updatedProgram,
     updatedWeeklySchedule: execCtx.updatedWeeklySchedule,

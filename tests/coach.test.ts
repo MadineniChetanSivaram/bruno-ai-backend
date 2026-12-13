@@ -43,6 +43,8 @@ describe('coach service', () => {
     expect(toolNames.has('update_diet_plan')).toBe(true);
     expect(toolNames.has('manage_gym_profile')).toBe(true);
     expect(toolNames.has('manage_notifications')).toBe(true);
+    expect(toolNames.has('complete_workout_session')).toBe(true);
+    expect(toolNames.has('control_app_ui')).toBe(true);
 
     expect(computeBmiCategory(17.9)).toBe('underweight');
     expect(computeBmiCategory(22.4)).toBe('normal');
